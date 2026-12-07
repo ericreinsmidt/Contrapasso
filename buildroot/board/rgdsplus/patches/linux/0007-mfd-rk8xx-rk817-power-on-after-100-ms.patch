@@ -1,0 +1,25 @@
+From: xylem
+Subject: [PATCH] mfd: rk8xx: RK817 powers on after a 100 ms button press
+
+The RK817 powers on once its button has been held 500 ms, its OTP default;
+bit 7 of PMIC_PWRON_KEY (0xF7) makes it 100 ms, as the RK809 ships. The RG
+DS Plus's U-Boot boot script set it, 12 ms of every boot; set it from the
+RK817's register table at probe instead.
+---
+--- a/drivers/mfd/rk8xx-core.c	2026-06-27 10:08:18.000000000 +0000
++++ b/drivers/mfd/rk8xx-core.c	2026-11-17 00:53:54.851921186 +0000
+@@ -286,6 +286,14 @@
+ 	{RK817_GPIO_INT_CFG, RK817_INT_POL_MSK, RK817_INT_POL_L},
+ 	{RK817_SYS_CFG(1), RK817_HOTDIE_TEMP_MSK | RK817_TSD_TEMP_MSK,
+ 					   RK817_HOTDIE_105 | RK817_TSD_140},
++	/*
++	 * xylem: power on after the button is held 100 ms rather than the
++	 * RK817's OTP default of 500 ms (bit 7 of PMIC_PWRON_KEY, 0xF7; the
++	 * RK809 ships at 100 ms). It takes effect from the next power-on and
++	 * lasts while the battery is connected. U-Boot's boot script wrote it
++	 * before: 12 ms of every boot, where this write rides on the probe.
++	 */
++	{RK817_SYS_CFG(6), BIT(7), BIT(7)},
+ };
+ 
+ static const struct rk808_reg_data rk818_pre_init_reg[] = {

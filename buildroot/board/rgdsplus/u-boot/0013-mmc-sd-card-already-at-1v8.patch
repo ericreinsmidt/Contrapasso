@@ -1,0 +1,48 @@
+From: xylem
+Subject: [PATCH] mmc: take an SD card that's already at 1.8 V as it is
+
+A card that wasn't power cycled may still signal at 1.8 V from the last
+boot (Linux leaves it so on a reboot) and won't take another CMD11, so
+U-Boot needed the card power cycled first: 120 ms off and settle, then
+about 120 ms for the card to wake from power-on. A card at 3.3 V reports
+no SDR50, SDR104 or DDR50 in its CMD6 bus modes, so a card that reports
+them is at 1.8 V already: switch the host side to 1.8 V and go on in UHS,
+as Linux's mmc_sd_card_using_v18() does.
+---
+--- a/drivers/mmc/mmc.c	2026-11-17 00:02:00.737527013 +0000
++++ b/drivers/mmc/mmc.c	2026-11-17 00:02:08.379465307 +0000
+@@ -14,6 +14,7 @@
+ #include <log.h>
+ #include <dm/device-internal.h>
+ #include <errno.h>
++#include <env.h>
+ #include <mmc.h>
+ #include <part.h>
+ #include <time.h>
+@@ -1864,6 +1865,26 @@
+ 	/* Restrict card's capabilities by what the host can do */
+ 	caps = card_caps & mmc->host_caps;
+ 
++#if CONFIG_IS_ENABLED(MMC_UHS_SUPPORT)
++	/*
++	 * xylem: a card that wasn't power cycled may still be at 1.8 V from
++	 * the last boot (Linux leaves it there on a reboot), and won't take a
++	 * CMD11 again. A card at 3.3 V reports no SDR50, SDR104 or DDR50 in
++	 * its bus modes (CMD6), so if it reports any, it's at 1.8 V already:
++	 * switch the host's side and carry on in UHS, as Linux does
++	 * (mmc_sd_card_using_v18). This lets U-Boot skip the card's power
++	 * cycle, and the card's slow wake from power-on with it.
++	 */
++	if (!uhs_en && (caps & (MMC_CAP(UHS_SDR50) | MMC_CAP(UHS_SDR104) |
++				MMC_CAP(UHS_DDR50))) &&
++	    mmc->signal_voltage != MMC_SIGNAL_VOLTAGE_180 &&
++	    !mmc_set_signal_voltage(mmc, MMC_SIGNAL_VOLTAGE_180)) {
++		uhs_en = true;
++		if (!IS_ENABLED(CONFIG_XPL_BUILD))
++			env_set("mmc_v18", "found");	/* development */
++	}
++#endif
++
+ 	if (!uhs_en)
+ 		caps &= ~UHS_CAPS;
+ 

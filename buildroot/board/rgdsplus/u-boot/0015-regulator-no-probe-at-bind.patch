@@ -1,0 +1,32 @@
+From: xylem
+Subject: [PATCH] regulator: don't probe always-on and boot-on regulators at bind
+
+U-Boot probes every regulator marked regulator-always-on or
+regulator-boot-on right after binding it, and the probe sets it to the
+device tree's settings. On the RG DS Plus, which runs U-Boot on the RK3568
+EVB's device tree, that was about 28 ms of every boot over I2C, putting the
+EVB's settings on this board's PMIC and driving the EVB's GPIOs for its
+fixed regulators. Probe regulators only when used; Linux sets up the rest.
+---
+--- a/drivers/power/regulator/regulator-uclass.c	2026-11-17 00:52:19.158652960 +0000
++++ b/drivers/power/regulator/regulator-uclass.c	2026-11-17 00:52:19.281405100 +0000
+@@ -455,12 +455,14 @@
+ 	}
+ 
+ 	/*
+-	 * In case the regulator has regulator-always-on or
+-	 * regulator-boot-on DT property, trigger probe() to
+-	 * configure its default state during startup.
++	 * xylem: no probe at bind for always-on and boot-on regulators. Each
++	 * probe sets its regulator to the device tree's settings, over I2C for
++	 * the PMIC's: about 28 ms of every boot on the RG DS Plus, which runs
++	 * U-Boot on the RK3568 EVB's device tree, so with the EVB's settings
++	 * on this board's PMIC, and the EVB's GPIOs for its fixed regulators.
++	 * U-Boot probes the regulators it uses (the SD card's I/O supply);
++	 * Linux sets up the rest.
+ 	 */
+-	if (uc_pdata->always_on || uc_pdata->boot_on)
+-		dev_or_flags(dev, DM_FLAG_PROBE_AFTER_BIND);
+ 
+ 	return 0;
+ }

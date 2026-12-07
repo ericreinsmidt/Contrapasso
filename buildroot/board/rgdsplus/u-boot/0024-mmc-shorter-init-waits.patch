@@ -1,0 +1,50 @@
+From: xylem
+Subject: [PATCH] mmc: shorter fixed waits in card init on the RK3568
+
+Card init runs twice per boot, in the SPL and in U-Boot proper, and each
+time it waited 2 ms after a power-off that doesn't cut the card's power on
+the RG DS Plus (its switch is a GPIO the boot holds on), 1 ms before CMD0
+and 2 ms after it. No wait after the power-off, none before CMD0 (the init
+stream has already clocked the card), and 1 ms after, as Linux does.
+---
+--- a/drivers/mmc/mmc.c	2026-11-17 00:34:44
++++ b/drivers/mmc/mmc.c	2026-11-17 00:34:44
+@@ -574,7 +574,13 @@
+ 	struct mmc_cmd cmd;
+ 	int err;
+ 
+-	udelay(1000);
++	/*
++	 * xylem: no wait before CMD0 (the init stream has already given the
++	 * card its clocks) and 1 ms after, as Linux does, in place of 1 ms and
++	 * 2 ms. Card init runs twice per boot, in the SPL and in U-Boot.
++	 */
++	if (!IS_ENABLED(CONFIG_ROCKCHIP_RK3568))
++		udelay(1000);
+ 
+ 	cmd.cmdidx = MMC_CMD_GO_IDLE_STATE;
+ 	cmd.cmdarg = 0;
+@@ -585,7 +591,7 @@
+ 	if (err)
+ 		return err;
+ 
+-	udelay(2000);
++	udelay(IS_ENABLED(CONFIG_ROCKCHIP_RK3568) ? 1000 : 2000);
+ 
+ 	return 0;
+ }
+@@ -2916,8 +2922,13 @@
+ 	/*
+ 	 * SD spec recommends at least 1ms of delay. Let's wait for 2ms
+ 	 * to be on the safer side.
++	 *
++	 * xylem: not on the RG DS Plus, where nothing here cuts the card's
++	 * power. Its switch is a GPIO the boot holds on (u-boot/0020 and the
++	 * preboot); the supplies the EVB device tree names don't switch it.
+ 	 */
+-	udelay(2000);
++	if (!IS_ENABLED(CONFIG_ROCKCHIP_RK3568))
++		udelay(2000);
+ 	return mmc_power_on(mmc);
+ }
+ 

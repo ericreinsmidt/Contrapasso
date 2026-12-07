@@ -1,0 +1,29 @@
+From: xylem
+Subject: [PATCH] booti: run a compressed kernel where it was unpacked
+
+booti unpacks a compressed kernel to kernel_comp_addr_r and copied it back
+over the compressed one at the load address: 7.6 ms for the RG DS Plus's
+14 MB kernel. An arm64 kernel with flags bit 3 runs from any 2 MB-aligned
+address, so run it from where it was unpacked; booti_setup() still moves
+it if that address isn't aligned or the kernel can't run anywhere.
+---
+--- a/cmd/booti.c	2026-11-17 00:44:30.597680831 +0000
++++ b/cmd/booti.c	2026-11-17 00:44:30.721241853 +0000
+@@ -72,9 +72,14 @@
+ 		if (ret)
+ 			return ret;
+ 		bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "xylem:decomp_done");
+-		/* dest_end contains the uncompressed Image size */
+-		memmove((void *) ld, (void *)dest, dest_end);
+-		bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "xylem:moved");
++		/*
++		 * xylem: run the kernel where it was unpacked rather than copy it
++		 * back over the compressed one (14 MB, 7.6 ms on the RG DS Plus).
++		 * An arm64 kernel with flags bit 3 may run from any 2 MB-aligned
++		 * address, and kernel_comp_addr_r is one; booti_setup() below
++		 * copies it to one that is if not.
++		 */
++		ld = dest;
+ 	}
+ 	unmap_sysmem((void *)ld);
+ 

@@ -1,0 +1,94 @@
+From: xylem
+Subject: [PATCH] Input: goodix: reset and set up the controller after probe returns
+
+The kernel waits for every probe, asynchronous ones too, before it mounts
+the root file system, and the Goodix reset sequence sleeps 70 ms or more:
+on the RG DS Plus the touch controller held the root mount back by about
+30 ms. Probe now takes the GPIOs and supplies and returns; the reset, the
+checks and the input device's setup run on a work item. remove cancels it,
+and waits for the config loader only if the work got as far as asking.
+---
+--- a/drivers/input/touchscreen/goodix.c	2026-11-17 01:39:37
++++ b/drivers/input/touchscreen/goodix.c	2026-11-17 01:39:38
+@@ -1303,12 +1303,23 @@
+ 
+ 	regulator_disable(ts->vddio);
+ 	regulator_disable(ts->avdd28);
++}
++
++static int goodix_ts_probe_finish(struct goodix_ts_data *ts);
++
++static void goodix_ts_probe_work(struct work_struct *work)
++{
++	struct goodix_ts_data *ts = container_of(work, struct goodix_ts_data,
++						 probe_work);
++	int error = goodix_ts_probe_finish(ts);
++
++	if (error)
++		dev_err(&ts->client->dev, "setup failed: %d\n", error);
+ }
+ 
+ static int goodix_ts_probe(struct i2c_client *client)
+ {
+ 	struct goodix_ts_data *ts;
+-	const char *cfg_name;
+ 	int error;
+ 
+ 	dev_dbg(&client->dev, "I2C Address: 0x%02x\n", client->addr);
+@@ -1353,7 +1364,26 @@
+ 					 goodix_disable_regulators, ts);
+ 	if (error)
+ 		return error;
++
++	/*
++	 * xylem: the controller's reset and setup run on a work item, after
++	 * probe has returned. The reset sequence sleeps 70 ms or more, and
++	 * the kernel waits for every probe, asynchronous ones too, before it
++	 * mounts the root file system: on the RG DS Plus the touch controller
++	 * held the root mount back by about 30 ms. The touchscreen shows up a
++	 * little after init starts instead.
++	 */
++	INIT_WORK(&ts->probe_work, goodix_ts_probe_work);
++	queue_work(system_unbound_wq, &ts->probe_work);
++	return 0;
++}
+ 
++static int goodix_ts_probe_finish(struct goodix_ts_data *ts)
++{
++	struct i2c_client *client = ts->client;
++	const char *cfg_name;
++	int error;
++
+ reset:
+ 	if (ts->reset_controller_at_probe) {
+ 		/* reset the controller */
+@@ -1405,6 +1435,7 @@
+ 				error);
+ 			return error;
+ 		}
++		ts->cfg_requested = true;
+ 
+ 		return 0;
+ 	} else {
+@@ -1420,7 +1451,8 @@
+ {
+ 	struct goodix_ts_data *ts = i2c_get_clientdata(client);
+ 
+-	if (ts->load_cfg_from_disk)
++	cancel_work_sync(&ts->probe_work);
++	if (ts->load_cfg_from_disk && ts->cfg_requested)
+ 		wait_for_completion(&ts->firmware_loading_complete);
+ }
+ 
+--- a/drivers/input/touchscreen/goodix.h	2026-11-17 01:39:37
++++ b/drivers/input/touchscreen/goodix.h	2026-11-17 01:39:38
+@@ -75,6 +75,9 @@
+ 
+ struct goodix_ts_data {
+ 	struct i2c_client *client;
++	/* xylem: the reset and setup, after probe has returned */
++	struct work_struct probe_work;
++	bool cfg_requested;
+ 	struct input_dev *input_dev;
+ 	struct input_dev *input_pen;
+ 	const struct goodix_chip_data *chip;

@@ -1,0 +1,7 @@
+config BR2_PACKAGE_CONTRAPASSO_FCEUMM
+	bool "contrapasso-fceumm"
+	help
+	  FCEUmm, the NES core, as the libretro shared object diatom loads:
+	  the exact build diatom and TortOS are tested against, from scutes'
+	  v1 release (github.com/ericreinsmidt/scutes), which can't change.
+	  Pinned by its hash (contrapasso-fceumm.hash). GPLv2.

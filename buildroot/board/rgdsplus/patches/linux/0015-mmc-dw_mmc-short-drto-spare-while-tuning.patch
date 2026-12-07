@@ -1,0 +1,32 @@
+From: xylem
+Subject: [PATCH] mmc: dw_mmc: 1 ms of spare on the data timeout timer while tuning
+
+A tuning phase that gets no data waits out the software data timeout,
+which adds 10 ms of spare to the hardware timeout. On the RG DS Plus one
+phase in 36 did at every boot: 10 ms of the 12 the tuning took. 1 ms of
+spare for the tuning commands; everything else keeps 10.
+---
+--- a/drivers/mmc/host/dw_mmc.c	2026-06-27 06:08:18
++++ b/drivers/mmc/host/dw_mmc.c	2026-11-17 01:50:18
+@@ -1867,8 +1867,19 @@
+ 
+ 	dev_dbg(host->dev, "drto_ms: %u\n", drto_ms);
+ 
+-	/* add a bit spare time */
+-	drto_ms += 10;
++	/*
++	 * add a bit spare time
++	 *
++	 * xylem: 1 ms of it while tuning. A tuning phase that gets no data
++	 * waits out this timer, and on the RG DS Plus one phase in 36 did,
++	 * at every boot: 10 ms of the 12 the tuning took.
++	 */
++	if (host->mrq && host->mrq->cmd &&
++	    (host->mrq->cmd->opcode == MMC_SEND_TUNING_BLOCK ||
++	     host->mrq->cmd->opcode == MMC_SEND_TUNING_BLOCK_HS200))
++		drto_ms += 1;
++	else
++		drto_ms += 10;
+ 
+ 	spin_lock_irqsave(&host->irq_lock, irqflags);
+ 	if (!test_bit(EVENT_DATA_COMPLETE, &host->pending_events))

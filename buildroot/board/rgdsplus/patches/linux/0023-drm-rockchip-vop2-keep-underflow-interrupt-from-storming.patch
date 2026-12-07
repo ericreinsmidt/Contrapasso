@@ -1,0 +1,110 @@
+From: burrow
+Subject: [PATCH] drm/rockchip: vop2: keep a port's underflow interrupt from storming
+
+VP_INT_POST_BUF_EMPTY (the port ran out of pixels for a line) was enabled
+with the output and never disabled, and the handler only logs it,
+ratelimited, and says it handled it, so the kernel's own check for a stuck
+interrupt never steps in. On the RG DS Plus, once the VOP's reads broke
+(after an IOMMU page fault as the farm exited), it fired about 137,000
+times a second until a reboot, one CPU taken up with it.
+
+Now it's disabled with the output, in atomic_disable, as DSP_HOLD_VALID
+is, and enabled again with it as before. And a port that raises it 1000
+times in a tenth of a second (six frames; a port that has broken gives
+thousands) has it masked until the port is next enabled, said once in the
+log. The display stays as wedged as it was, but the device stays
+responsive enough to save and reboot cleanly. Nothing is lost but log
+lines that were ratelimited anyway.
+---
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c	2026-11-20 13:33:37
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c	2026-11-20 13:34:10
+@@ -743,6 +743,35 @@
+ 	vop2_writel(vop2, RK3568_VP_INT_EN(vp->id), irq << 16);
+ }
+ 
++/*
++ * burrow: POST_BUF_EMPTY says the port ran out of pixels for a line. Now and
++ * then, that's a fetch that came late. A port whose reads have broken (after
++ * an IOMMU page fault, say) raises it again as fast as it's cleared: about
++ * 137,000 times a second on the RG DS Plus, a CPU taken up with it until a
++ * reboot. So past this many in a tenth of a second (six frames; a port that
++ * has broken gives thousands), it's masked for the port until the port is
++ * next enabled. It's only ever logged, so nothing is lost but the log.
++ */
++#define VOP2_POST_BUF_EMPTY_STORM	1000
++
++static void vop2_post_buf_empty(struct vop2_video_port *vp)
++{
++	struct vop2 *vop2 = vp->vop2;
++
++	drm_err_ratelimited(vop2->drm, "POST_BUF_EMPTY irq err at vp%d\n", vp->id);
++
++	if (time_after(jiffies, vp->post_buf_empty_since + HZ / 10)) {
++		vp->post_buf_empty_since = jiffies;
++		vp->post_buf_empty_count = 0;
++	}
++	if (++vp->post_buf_empty_count == VOP2_POST_BUF_EMPTY_STORM) {
++		vop2_crtc_disable_irq(vp, VP_INT_POST_BUF_EMPTY);
++		drm_err(vop2->drm,
++			"vp%d: POST_BUF_EMPTY %d times in 100 ms, masked until the port is next enabled\n",
++			vp->id, VOP2_POST_BUF_EMPTY_STORM);
++	}
++}
++
+ static int vop2_core_clks_prepare_enable(struct vop2 *vop2)
+ {
+ 	int ret;
+@@ -956,6 +985,8 @@
+ 		drm_info(vop2->drm, "wait for vp%d dsp_hold timeout\n", vp->id);
+ 
+ 	vop2_crtc_disable_irq(vp, VP_INT_DSP_HOLD_VALID);
++	/* burrow: and with the output off, its underflows (enabled again with it) */
++	vop2_crtc_disable_irq(vp, VP_INT_POST_BUF_EMPTY);
+ 
+ 	if (vp->dclk_src)
+ 		clk_set_parent(vp->dclk, vp->dclk_src);
+@@ -1670,6 +1701,8 @@
+ 
+ 	vcstate->yuv_overlay = is_yuv_output(vcstate->bus_format);
+ 
++	vp->post_buf_empty_count = 0;
++	vp->post_buf_empty_since = jiffies;
+ 	vop2_crtc_enable_irq(vp, VP_INT_POST_BUF_EMPTY);
+ 
+ 	polflags = 0;
+@@ -2220,7 +2253,7 @@
+ 	}
+ 
+ 	if (irqs & VP_INT_POST_BUF_EMPTY) {
+-		drm_err_ratelimited(vop2->drm, "POST_BUF_EMPTY irq err at vp%d\n", vp->id);
++		vop2_post_buf_empty(vp);
+ 		ret = IRQ_HANDLED;
+ 	}
+ 
+@@ -2276,9 +2309,7 @@
+ 			}
+ 
+ 			if (irqs & VP_INT_POST_BUF_EMPTY) {
+-				drm_err_ratelimited(vop2->drm,
+-						    "POST_BUF_EMPTY irq err at vp%d\n",
+-						    vp->id);
++				vop2_post_buf_empty(vp);
+ 				ret = IRQ_HANDLED;
+ 			}
+ 		}
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.h	2026-11-20 13:33:37
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.h	2026-11-20 13:33:41
+@@ -252,6 +252,13 @@
+ 	struct drm_pending_vblank_event *event;
+ 
+ 	unsigned int nlayers;
++
++	/*
++	 * burrow: POST_BUF_EMPTY interrupts since @post_buf_empty_since (in
++	 * jiffies), to mask a storm of them (vop2_post_buf_empty())
++	 */
++	unsigned int post_buf_empty_count;
++	unsigned long post_buf_empty_since;
+ };
+ 
+ /**

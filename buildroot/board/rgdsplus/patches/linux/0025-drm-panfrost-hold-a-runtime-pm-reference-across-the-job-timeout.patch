@@ -1,0 +1,138 @@
+From: burrow
+Subject: [PATCH] drm/panfrost: hold a runtime PM reference across the job timeout handler
+
+panfrost_job_timedout() reads the job slot registers, dumps the job and
+resets the GPU without holding a runtime PM reference of its own. The
+reference that keeps the GPU powered belongs to the job: it is taken in
+panfrost_job_hw_submit() and dropped when the job's interrupt is handled.
+Nothing stops the job from completing while the handler runs, and the
+first timeout of a boot gives it plenty of time, as panfrost_core_dump()
+copies every buffer the job uses (over 100 ms below). The job's interrupt
+stays unmasked until panfrost_reset() masks it, so the job completes
+normally, signals its fence and drops its reference; with nothing else queued, the GPU autosuspends 50 ms later and
+genpd powers its domain off. panfrost_reset()'s first register store
+(JOB_INT_MASK) then reaches a powered-off block, which on RK356x is an
+asynchronous external abort: an SError, and arm64 panics.
+
+Seen on an Anbernic RG DS Plus (RK3568, Mali-G52) with a fragment job of
+about 505 ms against the 500 ms timeout:
+
+  [2809.938620] panfrost fde60000.gpu: gpu sched timeout, js=0, config=0x7300, status=0x8, ...
+  [2810.047017] panfrost fde60000.gpu: Panfrost Dump: BO has no sgt, cannot dump
+  [2810.060965] SError Interrupt on CPU1, code 0x00000000be000011 -- SError
+  ...
+  [2810.061112] Kernel panic - not syncing: Asynchronous SError Interrupt
+  [2810.061127] Workqueue: panfrost-reset drm_sched_job_timedout
+  ...
+  [2810.061207]  panfrost_reset+0x70/0x2b0
+  [2810.061213]  panfrost_job_timedout+0x17c/0x1a0
+
+Take a runtime PM reference after the first fence check, with
+pm_runtime_get_if_active(), and drop it once the GPU has been reset or the
+timeout turns out to be spurious. An inactive GPU isn't running the job:
+if its fence is signaled, it completed (the timeout is spurious). If it
+isn't, the job never got going on the hardware: its submission failed, or
+the timer fired while run_job was still resuming the GPU, both unlikely.
+Unless the scheduler has already finished the job with an error, the GPU
+is resumed and reset anyway, as before, rather than have the timeout fire
+again and again; the reset treats it as the guilty job and doesn't run
+it again. And check the fence again after the dump: a
+job that completed meanwhile needs no reset.
+
+With runtime PM disabled (pm_runtime_get_if_active() returns -EINVAL), the
+GPU is powered, and nothing changes, except in system sleep, where
+panfrost_device_suspend() forced it off: a timeout then finds it suspended
+and returns NO_HANG without touching it.
+
+The same code is in mainline as of v7.4-rc3, so this could go upstream.
+---
+--- a/drivers/gpu/drm/panfrost/panfrost_job.c	2026-11-21 02:26:19
++++ b/drivers/gpu/drm/panfrost/panfrost_job.c	2026-11-21 02:40:21
+@@ -763,13 +763,50 @@
+ 	struct panfrost_job *job = to_panfrost_job(sched_job);
+ 	struct panfrost_device *pfdev = job->pfdev;
+ 	int js = panfrost_job_get_slot(job);
++	bool pm_held;
++	int ret;
+ 
+ 	/*
+ 	 * If the GPU managed to complete this jobs fence, the timeout has
+ 	 * fired before free-job worker. The timeout is spurious, so bail out.
+ 	 */
+ 	if (dma_fence_is_signaled(job->done_fence))
++		return DRM_GPU_SCHED_STAT_NO_HANG;
++
++	/*
++	 * Keep the GPU powered while it is inspected, dumped and reset. The
++	 * job may still complete from here on, dropping the runtime PM
++	 * reference it held, and with nothing else running the GPU then
++	 * autosuspends: a register access to a GPU whose power domain is
++	 * off is an asynchronous external abort (an SError) on RK356x.
++	 *
++	 * An idle GPU isn't running this job: if its fence is signaled, it
++	 * completed. If it isn't, the job never got going on the hardware
++	 * (its submission failed, or the timer fired while run_job was
++	 * still resuming the GPU); unless the scheduler has already finished
++	 * it with an error, wake the GPU and reset it anyway, rather than
++	 * have the timeout fire again and again.
++	 */
++	ret = pm_runtime_get_if_active(pfdev->base.dev);
++	if (!ret) {
++		if (dma_fence_is_signaled(job->done_fence) ||
++		    dma_fence_is_signaled(&sched_job->s_fence->finished))
++			return DRM_GPU_SCHED_STAT_NO_HANG;
++		ret = pm_runtime_resume_and_get(pfdev->base.dev);
++		if (ret) {
++			dev_err(pfdev->base.dev, "can't resume the GPU to reset it: %d\n", ret);
++			return DRM_GPU_SCHED_STAT_NO_HANG;
++		}
++		ret = 1;
++	} else if (ret < 0 && pm_runtime_status_suspended(pfdev->base.dev)) {
++		/*
++		 * Runtime PM disabled with the GPU suspended: system sleep,
++		 * where it was forced off, so nothing is running on it.
++		 */
+ 		return DRM_GPU_SCHED_STAT_NO_HANG;
++	}
++	/* (runtime PM disabled otherwise: the GPU is powered) */
++	pm_held = ret > 0;
+ 
+ 	/*
+ 	 * Panfrost IRQ handler may take a long time to process an interrupt
+@@ -784,7 +821,7 @@
+ 
+ 	if (dma_fence_is_signaled(job->done_fence)) {
+ 		dev_warn(pfdev->base.dev, "unexpectedly high interrupt latency\n");
+-		return DRM_GPU_SCHED_STAT_NO_HANG;
++		goto no_hang;
+ 	}
+ 
+ 	dev_err(pfdev->base.dev, "gpu sched timeout, js=%d, config=0x%x, status=0x%x, head=0x%x, tail=0x%x, sched_job=%p",
+@@ -797,10 +834,27 @@
+ 
+ 	panfrost_core_dump(job);
+ 
++	/*
++	 * The dump can take long enough (it copies every buffer the job
++	 * uses) for the job to complete meanwhile: then there is nothing to
++	 * reset.
++	 */
++	if (dma_fence_is_signaled(job->done_fence)) {
++		dev_warn(pfdev->base.dev, "job completed after its timeout, not resetting\n");
++		goto no_hang;
++	}
++
+ 	atomic_set(&pfdev->reset.pending, 1);
+ 	panfrost_reset(pfdev, sched_job);
+ 
++	if (pm_held)
++		pm_runtime_put_autosuspend(pfdev->base.dev);
+ 	return DRM_GPU_SCHED_STAT_RESET;
++
++no_hang:
++	if (pm_held)
++		pm_runtime_put_autosuspend(pfdev->base.dev);
++	return DRM_GPU_SCHED_STAT_NO_HANG;
+ }
+ 
+ static void panfrost_reset_work(struct work_struct *work)

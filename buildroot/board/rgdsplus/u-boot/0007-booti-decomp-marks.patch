@@ -1,0 +1,33 @@
+From: xylem
+Subject: [PATCH] cmd: booti: bootstage marks around unpacking the kernel
+
+Development only: where the time goes when booti unpacks a compressed
+kernel (the unpacking, then the copy back to the load address).
+---
+--- a/cmd/booti.c
++++ b/cmd/booti.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <bootm.h>
++#include <bootstage.h>
+ #include <command.h>
+ #include <env.h>
+ #include <image.h>
+@@ -64,13 +65,16 @@
+ 		debug("kernel image compression type %d size = 0x%08lx address = 0x%08lx\n",
+ 			ctype, comp_len, (ulong)dest);
+ 		decomp_len = comp_len * 10;
++		bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "xylem:decomp_start");
+ 		ret = image_decomp(ctype, 0, ld, IH_TYPE_KERNEL,
+ 				 (void *)dest, (void *)ld, comp_len,
+ 				 decomp_len, &dest_end);
+ 		if (ret)
+ 			return ret;
++		bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "xylem:decomp_done");
+ 		/* dest_end contains the uncompressed Image size */
+ 		memmove((void *) ld, (void *)dest, dest_end);
++		bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "xylem:moved");
+ 	}
+ 	unmap_sysmem((void *)ld);
+ 

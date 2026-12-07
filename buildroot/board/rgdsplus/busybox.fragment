@@ -1,0 +1,2 @@
+CONFIG_UDHCPD=y
+CONFIG_DHCPD_LEASES_FILE="/tmp/udhcpd.leases"

@@ -1,0 +1,67 @@
+From: xylem
+Subject: [PATCH] bootstage: put the records in the device tree as one property
+
+BOOTSTAGE_FDT added a node per record under /bootstage, with two
+properties each: three inserts per record, and every insert shifts the
+rest of the device tree along, since /bootstage sits near the start of
+it. With 58 records that was 22 ms of every boot on the RG DS Plus (72 ms
+before u-boot/0017). Write them as one string property instead,
+/bootstage/records, "name=us;" each ("name=+us" for an accumulated time),
+in the order they were made: one insert.
+---
+--- a/common/bootstage.c	2026-11-16 23:57:55
++++ b/common/bootstage.c	2026-11-16 23:58:05
+@@ -286,30 +286,33 @@
+ 		return -EINVAL;
+ 
+ 	/*
+-	 * Insert the timings to the device tree in the reverse order so
+-	 * that they can be printed in the Linux kernel in the right order.
++	 * xylem: all the records as one property, "name=us;" each ("name=+us"
++	 * for an accumulated time), in the order they were made. A node with
++	 * two properties per record meant three inserts each, and every insert
++	 * shifts the rest of the tree along (the node sits near its start):
++	 * 22 ms for 58 records on the RG DS Plus. This is one insert.
+ 	 */
+-	for (recnum = data->rec_count - 1, i = 0; recnum >= 0; recnum--, i++) {
+-		struct bootstage_record *rec = &data->record[recnum];
+-		int node;
++	{
++		int size = data->rec_count * 48 + 1, len = 0;
++		char *out = malloc(size);
+ 
+-		if (rec->id != BOOTSTAGE_ID_AWAKE && rec->time_us == 0)
+-			continue;
+-
+-		node = fdt_add_subnode(blob, bootstage, simple_itoa(i));
+-		if (node < 0)
+-			break;
++		if (!out)
++			return -ENOMEM;
++		out[0] = '\0';
++		for (recnum = 0; recnum < data->rec_count && len < size - 48; recnum++) {
++			struct bootstage_record *rec = &data->record[recnum];
+ 
+-		/* add properties to the node. */
+-		if (fdt_setprop_string(blob, node, "name",
+-				       get_record_name(buf, sizeof(buf), rec)))
++			if (rec->id != BOOTSTAGE_ID_AWAKE && rec->time_us == 0)
++				continue;
++			len += snprintf(out + len, size - len, "%s=%s%lu;",
++					get_record_name(buf, sizeof(buf), rec),
++					rec->start_us ? "+" : "",
++					(ulong)rec->time_us);
++		}
++		i = fdt_setprop_string(blob, bootstage, "records", out);
++		free(out);
++		if (i)
+ 			return -EINVAL;
+-
+-		/* Check if this is a 'mark' or 'accum' record */
+-		if (fdt_setprop_cell(blob, node,
+-				rec->start_us ? "accum" : "mark",
+-				rec->time_us))
+-			return -EINVAL;
+ 	}
+ 
+ 	return 0;

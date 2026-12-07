@@ -1,0 +1,43 @@
+From: xylem
+Subject: [PATCH] phy: rockchip: inno-usb2: no charger detection on the OTG port
+
+On a few warm boots in several hundred, the RG DS Plus came up with no USB
+link: Linux ran, but the computer saw no device until a replug or a
+reboot. About 2 s after probe, with the gadget already up, the PHY driver
+runs BC1.2 charger detection. Its data contact detection normally sees the
+host on the first 100 ms poll, and the port is a standard downstream port
+(SDP). On the bad boots it saw nothing on all 6 polls, so the driver took
+the port for a floating charger (DCP) and powered the PHY off, for good:
+dwc3 logged "failed to enable ep0out" at 2.7489 s, in the host's
+enumeration. A test kernel that forced the data contact timeout lost USB
+on every boot, with the PHY off at 2.7486 s (2026-11-23).
+
+Nothing on these boards reads the charger type: the RK817 charger doesn't
+use the extcon, and no other consumer is built. So a port with VBUS is now
+an SDP straight away, which is what the detection finds when it works, and
+the PHY stays on. That also stops 0.14 s or more of probing D+ and D- under
+a working link on every boot.
+---
+--- a/drivers/phy/rockchip/phy-rockchip-inno-usb2.c
++++ b/drivers/phy/rockchip/phy-rockchip-inno-usb2.c
+@@ -691,8 +691,18 @@
+ 			dev_dbg(&rport->phy->dev, "vbus_attach\n");
+ 			switch (rphy->chg_state) {
+ 			case USB_CHG_STATE_UNDEFINED:
+-				schedule_delayed_work(&rport->chg_work, 0);
+-				return;
++				/*
++				 * xylem: no BC1.2 charger detection. It runs
++				 * with the gadget already up, and when its data
++				 * contact detection missed the host, it took the
++				 * port for a floating charger and powered the PHY
++				 * off for good. Nothing reads the charger type on
++				 * these boards, so a port with VBUS is a standard
++				 * downstream port, as the detection finds anyway.
++				 */
++				rphy->chg_type = POWER_SUPPLY_TYPE_USB;
++				rphy->chg_state = USB_CHG_STATE_DETECTED;
++				fallthrough;
+ 			case USB_CHG_STATE_DETECTED:
+ 				switch (rphy->chg_type) {
+ 				case POWER_SUPPLY_TYPE_USB:

@@ -1,0 +1,23 @@
+From: xylem
+Subject: [PATCH] init: poll for the root device every millisecond, not 5
+
+With rootwait, the kernel looks for the root device and sleeps 5 ms
+between looks. On the RG DS Plus the card was ready 5.4 ms before the
+mount began. 0.5 to 1 ms between looks instead.
+---
+--- a/init/do_mounts.c	2026-11-17 10:41:05.655275119 +0000
++++ b/init/do_mounts.c	2026-11-17 10:41:05.659263063 +0000
+@@ -417,7 +417,12 @@
+ 
+ 	while (!driver_probe_done() ||
+ 	       early_lookup_bdev(root_device_name, &ROOT_DEV) < 0) {
+-		msleep(5);
++		/*
++		 * xylem: look again within a millisecond, not 5: the root
++		 * device turns up while this sleeps, and on the RG DS Plus
++		 * the card was ready 5 ms before the mount began.
++		 */
++		usleep_range(500, 1000);
+ 		if (root_wait > 0 && ktime_after(ktime_get_raw(), end))
+ 			break;
+ 	}

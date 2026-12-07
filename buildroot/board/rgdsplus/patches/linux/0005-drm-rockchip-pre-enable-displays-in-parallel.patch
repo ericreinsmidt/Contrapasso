@@ -1,0 +1,216 @@
+From: xylem
+Subject: [PATCH] drm/rockchip: pre-enable the displays' bridge chains in parallel
+
+The RG DS Plus drives two DSI panels, one per VOP2 port, and each panel's
+prepare (supplies, reset, init sequence with its sleep-out wait) takes about
+0.25 s. drm_atomic_helper_commit_tail_rpm() pre-enables one encoder's
+bridge chain after the other, so the first mode-set took 0.6 s and the
+second panel waited on the first. Rockchip's commit tail is now that helper
+with each chain's pre-enable run at once, in an exclusive async domain
+(async_synchronize_full(), which the root mount waits on, never waits for
+the panels), and waited for together.
+
+burrow, 2026-11-20: and the old framebuffers are let go only once the
+hardware has latched the new frame: a wait for flip_done (as
+drm_atomic_helper_wait_for_flip_done() makes it, with a shorter timeout,
+below) where the helper has drm_atomic_helper_wait_for_vblanks(). The vblank wait
+returns as soon as the counter moves, at a frame-start interrupt, but VOP2
+takes up a new configuration only when the port's CFG_DONE bit is consumed
+at a frame's start. A flush that lands after that point but before the
+interrupt is handled latches a frame later, so the old buffer was still
+being scanned out when cleanup dropped its framebuffer and the buffer was
+unmapped from the VOP's IOMMU: a page fault, and on the RG DS Plus a
+display wedged in a POST_BUF_EMPTY storm until a reboot, now and then as
+the farm exited (once within nine farm starts).
+
+The commit setup gives every CRTC in a commit an event, one of its own if
+userspace asked for none (only CRTCs that stay off, and legacy cursor
+updates, complete at once), and VOP2 sends it from the frame-start
+interrupt only once its port's CFG_DONE bit has cleared, or from
+atomic_disable once the port's standby has taken. So flip_done means the
+new frame latched. In the usual case it comes at the same interrupt the
+vblank wait returned at; it costs one more frame only in the racy case.
+The other way was a wait on CFG_DONE in a VOP2 cleanup_fb hook, local to
+VOP2, but that would have to keep from reading the VOP's registers after a
+commit that powered it down, and it would repeat the check the interrupt
+handler already makes; flip_done covers every path (an exit, a crash, an
+RmFB, fbdev's restore) with the driver's own event.
+
+The wait is the helper's own, but with 1 s for each CRTC where the helper
+gives 10, and the same "flip_done timed out" line. On a VOP that has
+stopped sending events (a wedged one), each blocking commit would otherwise
+wait 10 s here and 10 s more in the next commit's wait for this one, about
+20 s a commit where it was about 11, and a power-off makes several.
+---
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_fb.c	2026-06-27 10:08:18.000000000 +0000
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_fb.c	2026-11-16 23:47:01.708077681 +0000
+@@ -4,14 +4,19 @@
+  * Author:Mark Yao <mark.yao@rock-chips.com>
+  */
+ 
++#include <linux/async.h>
+ #include <linux/kernel.h>
+ 
+ #include <drm/drm.h>
+ #include <drm/drm_atomic.h>
++#include <drm/drm_atomic_helper.h>
++#include <drm/drm_bridge.h>
++#include <drm/drm_connector.h>
+ #include <drm/drm_damage_helper.h>
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_framebuffer.h>
+ #include <drm/drm_gem_framebuffer_helper.h>
++#include <drm/drm_print.h>
+ #include <drm/drm_probe_helper.h>
+ 
+ #include "rockchip_drm_drv.h"
+@@ -24,8 +29,148 @@
+ 	.dirty	       = drm_atomic_helper_dirtyfb,
+ };
+ 
++/*
++ * xylem: pre-enable each display's bridge chain at the same time. The RG DS
++ * Plus has two DSI panels, one per VOP2 port, and a panel's prepare (its
++ * supplies, reset, init sequence with its sleep-out wait) takes about 0.25 s;
++ * the helper pre-enables one encoder's chain after the other, so the second
++ * panel waited for the first. The chains share no hardware that isn't
++ * locked already (each its own DSI host, PHY, reset line and panel; the
++ * GRF, clocks and regulators behind their frameworks' locks). An exclusive
++ * async domain, so async_synchronize_full() (the root mount waits on it)
++ * doesn't wait for the panels.
++ */
++#define ROCKCHIP_MAX_PARALLEL_CHAINS	4
++
++struct rockchip_chain_pre_enable {
++	struct drm_bridge *bridge;
++	struct drm_atomic_state *state;
++};
++
++static void rockchip_chain_pre_enable_one(void *data, async_cookie_t cookie)
++{
++	struct rockchip_chain_pre_enable *chain = data;
++
++	drm_atomic_bridge_chain_pre_enable(chain->bridge, chain->state);
++}
++
++static void rockchip_commit_encoder_bridge_pre_enable(struct drm_device *dev,
++						      struct drm_atomic_state *state)
++{
++	struct rockchip_chain_pre_enable chains[ROCKCHIP_MAX_PARALLEL_CHAINS];
++	ASYNC_DOMAIN_EXCLUSIVE(domain);
++	struct drm_connector_state *new_conn_state;
++	struct drm_connector *connector;
++	int i, n = 0;
++
++	for_each_new_connector_in_state(state, connector, new_conn_state, i) {
++		struct drm_bridge *bridge;
++
++		if (!new_conn_state->best_encoder)
++			continue;
++
++		if (!new_conn_state->crtc->state->active ||
++		    !drm_atomic_crtc_needs_modeset(new_conn_state->crtc->state))
++			continue;
++
++		bridge = drm_bridge_chain_get_first_bridge(new_conn_state->best_encoder);
++		if (n == ARRAY_SIZE(chains)) {
++			drm_atomic_bridge_chain_pre_enable(bridge, state);
++			drm_bridge_put(bridge);
++			continue;
++		}
++		chains[n].bridge = bridge;
++		chains[n].state = state;
++		async_schedule_domain(rockchip_chain_pre_enable_one, &chains[n],
++				      &domain);
++		n++;
++	}
++
++	async_synchronize_full_domain(&domain);
++
++	for (i = 0; i < n; i++)
++		drm_bridge_put(chains[i].bridge);
++}
++
++/*
++ * drm_atomic_helper_commit_tail_rpm(), with the pre-enables in parallel, and
++ * the old buffers let go only once the new frame has latched.
++ *
++ * burrow: the helper waits for the vblank counter to move before it cleans
++ * up the old plane states, and with them goes the last reference to a
++ * framebuffer taken off a plane: its buffer is unmapped from the VOP's IOMMU
++ * then and there. But VOP2's window registers take effect only when the
++ * port's CFG_DONE bit is taken up at a frame's start. When the flush lands
++ * after that point but before the frame-start interrupt is handled, the
++ * counter moves at that interrupt while the old configuration, and the old
++ * buffer, are scanned out for one more frame. Unmapped under the VOP's
++ * reads, that's an IOMMU page fault, and on the RG DS Plus the display then
++ * stays wedged (a POST_BUF_EMPTY storm) until a reboot: now and then as the
++ * farm exited.
++ *
++ * drm_atomic_helper_setup_commit() gives every CRTC in a commit an event
++ * (one of its own when userspace asked for none), unless the CRTC stays off,
++ * and VOP2 sends it from the frame-start interrupt only once its port's
++ * CFG_DONE bit has cleared, or from atomic_disable once the port's standby
++ * has taken. So waiting for flip_done waits for the hardware to have
++ * latched the new frame. It costs the same frame as before, and one more
++ * only in exactly the case above. (A wait on CFG_DONE in VOP2's cleanup_fb
++ * was the other way, local to VOP2, but it would have to keep from reading
++ * the VOP's registers after a commit that powered the VOP down, and it
++ * would repeat the check the interrupt handler already makes.)
++ *
++ * The wait is drm_atomic_helper_wait_for_flip_done()'s, with a second for
++ * each CRTC where the helper gives ten. On a VOP that has stopped sending
++ * events (a wedged one), each blocking commit would wait ten seconds here and
++ * ten more in the next commit's wait for this one, which could stretch a
++ * power-off past a minute; with a second here, it's about what the vblank
++ * wait cost.
++ */
++static void rockchip_wait_for_flip_done(struct drm_device *dev,
++					struct drm_atomic_state *state)
++{
++	int i;
++
++	for (i = 0; i < dev->mode_config.num_crtc; i++) {
++		struct drm_crtc_commit *commit = state->crtcs[i].commit;
++		struct drm_crtc *crtc = state->crtcs[i].ptr;
++
++		if (!crtc || !commit)
++			continue;
++		if (!wait_for_completion_timeout(&commit->flip_done, HZ))
++			drm_err(dev, "[CRTC:%d:%s] flip_done timed out\n",
++				crtc->base.id, crtc->name);
++	}
++
++	if (state->fake_commit)
++		complete_all(&state->fake_commit->flip_done);
++}
++
++static void rockchip_atomic_commit_tail(struct drm_atomic_state *state)
++{
++	struct drm_device *dev = state->dev;
++
++	drm_atomic_helper_commit_modeset_disables(dev, state);
++
++	drm_atomic_helper_commit_crtc_enable(dev, state);
++	rockchip_commit_encoder_bridge_pre_enable(dev, state);
++	drm_atomic_helper_commit_encoder_bridge_enable(dev, state);
++	drm_atomic_helper_commit_writebacks(dev, state);
++
++	drm_atomic_helper_commit_planes(dev, state,
++					DRM_PLANE_COMMIT_ACTIVE_ONLY);
++
++	drm_atomic_helper_fake_vblank(state);
++
++	drm_atomic_helper_commit_hw_done(state);
++
++	rockchip_wait_for_flip_done(dev, state);
++
++	drm_atomic_helper_cleanup_planes(dev, state);
++}
++
+ static const struct drm_mode_config_helper_funcs rockchip_mode_config_helpers = {
+-	.atomic_commit_tail = drm_atomic_helper_commit_tail_rpm,
++	.atomic_commit_tail = rockchip_atomic_commit_tail,
+ };
+ 
+ static struct drm_framebuffer *

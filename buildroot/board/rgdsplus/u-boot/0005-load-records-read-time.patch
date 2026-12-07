@@ -1,0 +1,17 @@
+From: xylem
+Subject: [PATCH] fs: load records how long the read took
+
+load prints its read time and speed on the console, which no one can see here.
+It now also leaves the time in the environment as load_ms, so boot.cmd can
+pass the kernel's load time to the kernel command line. Development only.
+---
+--- a/fs/fs.c
++++ b/fs/fs.c
+@@ -849,6 +849,7 @@
+ 	time = get_timer(0);
+ 	ret = _fs_read(filename, addr, pos, bytes, 1, &len_read);
+ 	time = get_timer(time);
++	env_set_ulong("load_ms", time);	/* xylem: for boot.cmd */
+ 	if (ret < 0) {
+ 		log_err("Failed to load '%s'\n", filename);
+ 		return 1;

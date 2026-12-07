@@ -1,0 +1,18 @@
+# Build output, copied out of the Docker volume
+/out/
+# Each person's own space: SSH keys, plans, backlog, notes, drafts, scratch,
+# and the stock card image. Never committed.
+/local/
+# Retired things kept for reference, out of the repository
+/attic/
+# Buildroot's downloads and build tree, if ever kept in-tree
+/buildroot/dl/
+/buildroot/output/
+# Finder
+.DS_Store
+# ROMs never go in the repository
+*.nes
+
+# diatom's build output
+/diatom/build/
+/diatom/cores/*.so

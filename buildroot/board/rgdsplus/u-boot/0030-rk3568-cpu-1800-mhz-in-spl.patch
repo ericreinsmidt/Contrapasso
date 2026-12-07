@@ -1,0 +1,248 @@
+From: xylem
+Subject: [PATCH] rockchip: rk3568: the CPU at 1800 MHz from the SPL's board init on
+
+1800 MHz needs 1150 mV; vdd_cpu (a Silergy SYR827 at I2C0 0x40) comes up at
+1000 mV, enough for the 1104 MHz the clock driver sets (u-boot/0029). The
+SPL's board init writes 1150 mV to the regulator's running voltage, reads it
+back, waits for the ramp, sets the CPU GRF field BL31 sets at that voltage,
+then raises the CPU clock to 1800 MHz. Not 1992 MHz, the top of the RK3568's
+operating points: raised to it here, a second RG DS Plus never booted,
+though its chip runs 1992 MHz under Linux. The raise parks the cores and the
+cluster's shared clock on GPLL while the APLL relocks: U-Boot's own path
+takes the cores off the APLL ahead of its slow-mode switch, so powering the
+APLL down stopped them. U-Boot proper's clock driver keeps the raised clock;
+any other it finds goes to 1104 MHz as before, so a failed write leaves the
+CPU at a clock its voltage carries.
+---
+--- a/arch/arm/include/asm/arch-rockchip/cru_rk3568.h
++++ b/arch/arm/include/asm/arch-rockchip/cru_rk3568.h
+@@ -18,6 +18,11 @@
+  * kernel's boot up to its late probes.
+  */
+ #define APLL_HZ		(1104 * MHz)
++/*
++ * xylem: the SPL raises the CPU to this once it has raised vdd_cpu for it
++ * (rk3568.c, spl_board_init), and U-Boot proper keeps it.
++ */
++#define APLL_RAISED_HZ	(1800 * MHz)
+ #define GPLL_HZ		(1188 * MHz)
+ #define CPLL_HZ		(1000 * MHz)
+ #define PPLL_HZ		(200 * MHz)
+@@ -509,4 +514,9 @@
+ 	CPLL_100M_DIV_SHIFT		= 0,
+ 	CPLL_100M_DIV_MASK		= 0x1f << CPLL_100M_DIV_SHIFT,
+ };
++struct udevice;
++
++/* xylem: the SPL's raise to APLL_RAISED_HZ (clk_rk3568.c) */
++int rk3568_armclk_raise(struct udevice *dev);
++
+ #endif
+--- a/drivers/clk/rockchip/clk_rk3568.c
++++ b/drivers/clk/rockchip/clk_rk3568.c
+@@ -38,6 +38,13 @@
+ #define DIV_TO_RATE(input_rate, div)    ((input_rate) / ((div) + 1))
+ 
+ static struct rockchip_cpu_rate_table rk3568_cpu_rates[] = {
++	/*
++	 * xylem: 1800 MHz for the SPL's raise (APLL_RAISED_HZ), with the
++	 * dividers of 1416 MHz below: the core's bus clocks at 1/2, the GIC,
++	 * debug and peripheral clocks at 1/6. (1992 MHz, with BL31's 1/7 for
++	 * it, booted one RG DS Plus but not another; see rk3568.c.)
++	 */
++	RK3568_CPUCLK_RATE(1800000000, 1, 5),
+ 	RK3568_CPUCLK_RATE(1416000000, 1, 5),
+ 	RK3568_CPUCLK_RATE(1296000000, 1, 5),
+ 	RK3568_CPUCLK_RATE(1200000000, 1, 3),
+@@ -52,6 +59,8 @@
+ 
+ static struct rockchip_pll_rate_table rk3568_pll_rates[] = {
+ 	/* _mhz, _refdiv, _fbdiv, _postdiv1, _postdiv2, _dsmpd, _frac */
++	/* xylem: as BL31 and Linux set it, 24 MHz x 75 */
++	RK3036_PLL_RATE(1800000000, 1, 75, 1, 1, 1, 0),
+ 	RK3036_PLL_RATE(1608000000, 1, 67, 1, 1, 1, 0),
+ 	RK3036_PLL_RATE(1416000000, 1, 118, 2, 1, 1, 0),
+ 	RK3036_PLL_RATE(1296000000, 1, 108, 2, 1, 1, 0),
+@@ -2867,7 +2876,92 @@
+ 	.set_parent = rk3568_clk_set_parent,
+ #endif
+ };
++
++/*
++ * xylem: the CPU clocks the clock driver leaves alone at its start. U-Boot
++ * proper keeps the clock the SPL raised once vdd_cpu was up for it; any
++ * other goes to APLL_HZ, which vdd_cpu's power-on voltage carries.
++ */
++static bool rk3568_armclk_keep(ulong hz)
++{
++#ifndef CONFIG_XPL_BUILD
++	if (hz == APLL_RAISED_HZ)
++		return true;
++#endif
++	return hz == APLL_HZ;
++}
++
++#ifdef CONFIG_XPL_BUILD
++/*
++ * xylem: the SPL raises the CPU clock to APLL_RAISED_HZ once vdd_cpu is up
++ * for it (rk3568.c). What the CRU's core bits do, measured on the RG DS Plus
++ * (a timed loop under Linux, with the clocks as U-Boot leaves them): the
++ * cores run from the APLL after its slow-mode switch, or from GPLL with
++ * clksel0 bit 6; clksel0 bit 7 (CLK_CORE_PRE_SEL above) takes them from the
++ * APLL ahead of that switch, so powering the APLL down to relock it stops
++ * them. clksel2 (sclk_core) isn't the cores' clock but the cluster's shared
++ * one: halving it cost about 5%, and at 1992 MHz from the APLL undivided the
++ * CPU hung. So the raise parks the shared clock and then the cores on GPLL,
++ * relocks the APLL, and moves them back, the shared clock at half the APLL,
++ * as BL31 runs it at 1416 MHz. The same steps by hand from Linux reached
++ * 1800 and 1992 MHz and ran four cores flat out; with bit 7 instead of the
++ * park they hung at the APLL's power-down, as the first SPLs did.
++ */
++#define XYLEM_CORE_GPLL		BIT(6)
++
++int rk3568_armclk_raise(struct udevice *dev)
++{
++	struct rk3568_clk_priv *priv = dev_get_priv(dev);
++	struct rk3568_cru *cru = priv->cru;
++	const struct rockchip_cpu_rate_table *rate;
++	int ret;
++
++	rate = rockchip_get_cpu_settings(rk3568_cpu_rates, APLL_RAISED_HZ);
++	if (!rate)
++		return -EINVAL;
+ 
++	/* the shared clock, then the cores, to GPLL */
++	rk_clrsetreg(&cru->clksel_con[2],
++		     SCLK_CORE_PRE_SEL_MASK | SCLK_CORE_SRC_SEL_MASK |
++		     SCLK_CORE_SRC_DIV_MASK,
++		     (SCLK_CORE_PRE_SEL_SRC << SCLK_CORE_PRE_SEL_SHIFT) |
++		     (SCLK_CORE_SRC_SEL_GPLL << SCLK_CORE_SRC_SEL_SHIFT) |
++		     (1 << SCLK_CORE_SRC_DIV_SHIFT));
++	rk_clrsetreg(&cru->clksel_con[0],
++		     CLK_CORE_PRE_SEL_MASK | XYLEM_CORE_GPLL,
++		     (CLK_CORE_PRE_SEL_SRC << CLK_CORE_PRE_SEL_SHIFT) |
++		     XYLEM_CORE_GPLL);
++
++	rk_clrsetreg(&cru->clksel_con[3],
++		     GICCLK_CORE_DIV_MASK | ATCLK_CORE_DIV_MASK,
++		     rate->pclk_div << GICCLK_CORE_DIV_SHIFT |
++		     rate->pclk_div << ATCLK_CORE_DIV_SHIFT);
++	rk_clrsetreg(&cru->clksel_con[4],
++		     PERIPHCLK_CORE_PRE_DIV_MASK | PCLK_CORE_PRE_DIV_MASK,
++		     rate->pclk_div << PCLK_CORE_PRE_DIV_SHIFT |
++		     rate->pclk_div << PERIPHCLK_CORE_PRE_DIV_SHIFT);
++	rk_clrsetreg(&cru->clksel_con[5],
++		     ACLK_CORE_NDFT_DIV_MASK,
++		     rate->aclk_div << ACLK_CORE_NDFT_DIV_SHIFT);
++
++	ret = rockchip_pll_set_rate(&rk3568_pll_clks[APLL], priv->cru, APLL,
++				    APLL_RAISED_HZ);
++
++	/* the cores, then the shared clock, back on the APLL */
++	rk_clrsetreg(&cru->clksel_con[0], XYLEM_CORE_GPLL, 0);
++	rk_clrsetreg(&cru->clksel_con[2],
++		     SCLK_CORE_SRC_SEL_MASK | SCLK_CORE_SRC_DIV_MASK,
++		     (SCLK_CORE_SRC_SEL_APLL << SCLK_CORE_SRC_SEL_SHIFT) |
++		     (1 << SCLK_CORE_SRC_DIV_SHIFT));
++	if (ret)
++		return ret;
++
++	priv->armclk_init_hz = APLL_RAISED_HZ;
++
++	return 0;
++}
++#endif
++
+ static void rk3568_clk_init(struct rk3568_clk_priv *priv)
+ {
+ 	int ret;
+@@ -2880,7 +2974,7 @@
+ 		priv->armclk_init_hz = priv->armclk_enter_hz;
+ 	}
+ 
+-	if (priv->armclk_init_hz != APLL_HZ) {
++	if (!rk3568_armclk_keep(priv->armclk_init_hz)) {
+ 		ret = rk3568_armclk_set_clk(priv, APLL_HZ);
+ 		if (!ret)
+ 			priv->armclk_init_hz = APLL_HZ;
+--- a/arch/arm/mach-rockchip/rk3568/rk3568.c
++++ b/arch/arm/mach-rockchip/rk3568/rk3568.c
+@@ -6,12 +6,15 @@
+ #define LOG_CATEGORY LOGC_ARCH
+ 
+ #include <dm.h>
++#include <i2c.h>
+ #include <misc.h>
+ #include <asm/armv8/mmu.h>
+ #include <asm/arch-rockchip/bootrom.h>
++#include <asm/arch-rockchip/cru_rk3568.h>
+ #include <asm/arch-rockchip/grf_rk3568.h>
+ #include <asm/arch-rockchip/hardware.h>
+ #include <dt-bindings/clock/rk3568-cru.h>
++#include <linux/delay.h>
+ 
+ #define PMUGRF_BASE			0xfdc20000
+ #define GRF_BASE			0xfdc60000
+@@ -166,6 +169,62 @@
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_XPL_BUILD
++/*
++ * xylem, RG DS Plus: the CPU at 1800 MHz from here on, for the rest of the
++ * SPL, U-Boot and the kernel's boot up to cpufreq. It needs 1150 mV, and
++ * vdd_cpu (a Silergy SYR827 at I2C0 0x40, 712.5 mV plus 12.5 mV a step,
++ * VSEL0 the running voltage) comes up at 1000 mV. So the voltage first, read
++ * back, then the CPU GRF setting BL31 uses at that voltage, then the clock.
++ * If the write or the read-back fails, the CPU stays at APLL_HZ (1104 MHz),
++ * which 1000 mV carries. A warm reboot finds vdd_cpu where Linux left it,
++ * 1150 mV at 1992 MHz.
++ *
++ * Not 1992 MHz, the top of the RK3568's operating points and what Linux runs
++ * this CPU at: raised to it here, one RG DS Plus booted and another didn't
++ * (the LED stayed amber), though that one's chip runs 1992 MHz under Linux.
++ * Waiting 1 ms for the voltage, with the ramp set to Linux's 4 mV/us, didn't
++ * change that. 1800 MHz boots both, about 10 ms behind 1992.
++ */
++#define VDD_CPU_I2C_ADDR	0x40
++#define VDD_CPU_VSEL0		0x00
++#define VDD_CPU_RAISED		(0x80 | 35)	/* buck on, 712.5 + 35 * 12.5 = 1150 mV */
++
++/*
++ * CPU GRF 0x010 and 0x110: BL31 leaves 0x43 at 1025 mV (1416 MHz), 0x3b at
++ * 1100 mV (1608 MHz) and 0x33 at 1150 mV (1800 and 1992 MHz), read under
++ * Linux. arch_cpu_init above calls it the core PVTPLL's ring length and
++ * sets 0x2b; bits 7:4 to 3 make it 0x3b, as in the raise tested from Linux.
++ * Set before the raise, as BL31 sets it with the voltage.
++ */
++#define CPU_GRF_CORE_A		0xfdc30010
++#define CPU_GRF_CORE_B		0xfdc30110
++#define CPU_GRF_MARGIN_1150MV	0x00f00030
++
++void spl_board_init(void)
++{
++	struct udevice *chip, *cru;
++
++	if (i2c_get_chip_for_busnum(0, VDD_CPU_I2C_ADDR, 1, &chip))
++		return;
++	if (dm_i2c_reg_write(chip, VDD_CPU_VSEL0, VDD_CPU_RAISED))
++		return;
++	if (dm_i2c_reg_read(chip, VDD_CPU_VSEL0) != VDD_CPU_RAISED)
++		return;
++	/* 150 mV up at the 2.3 mV/us of the board's device tree: 65 us */
++	udelay(200);
++
++	writel(CPU_GRF_MARGIN_1150MV, CPU_GRF_CORE_A);
++	writel(CPU_GRF_MARGIN_1150MV, CPU_GRF_CORE_B);
++
++	if (uclass_get_device_by_driver(UCLASS_CLK,
++					DM_DRIVER_GET(rockchip_rk3568_cru),
++					&cru))
++		return;
++	rk3568_armclk_raise(cru);
++}
++#endif
++
+ #define RK3568_OTP_CPU_CODE_OFFSET		0x02
+ #define RK3568_OTP_SPECIFICATION_OFFSET		0x07
+ #define RK3568_OTP_PERFORMANCE_OFFSET		0x22

@@ -1,0 +1,105 @@
+# contrapasso on the Anbernic RG DS Plus (Rockchip RK3568). The minimal base: it
+# boots from the SD card and gives a shell over the USB cable. Speed first; add
+# only what Contra needs, and only after it earns its boot time.
+
+# CPU and toolchain. glibc, so prebuilt libretro cores run as built.
+BR2_aarch64=y
+BR2_cortex_a55=y
+BR2_ARM_FPU_FP_ARMV8=y
+BR2_TOOLCHAIN_BUILDROOT_GLIBC=y
+BR2_CCACHE=y
+BR2_GCC_VERSION_15_X=y
+BR2_KERNEL_HEADERS_6_19=y
+# C++, for Mesa
+BR2_TOOLCHAIN_BUILDROOT_CXX=y
+# Packages build side by side (scripts/build.sh runs make -j): each gets its
+# own host and staging directories
+BR2_PER_PACKAGE_DIRECTORIES=y
+
+# System: busybox init, devtmpfs, no udev
+BR2_TARGET_GENERIC_HOSTNAME="rgdsplus"
+BR2_TARGET_GENERIC_ISSUE="contrapasso"
+BR2_INIT_BUSYBOX=y
+# udhcpd (for the USB-cable network) isn't in the default busybox config
+BR2_PACKAGE_BUSYBOX_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_CONTRAPASSO_PATH)/board/rgdsplus/busybox.fragment"
+BR2_ROOTFS_DEVICE_CREATION_DYNAMIC_DEVTMPFS=y
+# No getty on a serial line we can't reach yet: see rootfs-overlay/etc/inittab
+# BR2_TARGET_GENERIC_GETTY is not set
+BR2_ROOTFS_OVERLAY="$(BR2_EXTERNAL_CONTRAPASSO_PATH)/board/rgdsplus/rootfs-overlay"
+BR2_ROOTFS_POST_BUILD_SCRIPT="$(BR2_EXTERNAL_CONTRAPASSO_PATH)/board/rgdsplus/post-build.sh"
+BR2_ROOTFS_POST_IMAGE_SCRIPT="$(BR2_EXTERNAL_CONTRAPASSO_PATH)/board/rgdsplus/post-image.sh"
+
+# Kernel: kernel.org 7.1.2 with ROCKNIX's patches, config and device tree
+BR2_LINUX_KERNEL=y
+BR2_LINUX_KERNEL_CUSTOM_VERSION=y
+BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="7.1.2"
+BR2_LINUX_KERNEL_PATCH="$(BR2_EXTERNAL_CONTRAPASSO_PATH)/board/rgdsplus/patches/linux"
+BR2_LINUX_KERNEL_USE_CUSTOM_CONFIG=y
+BR2_LINUX_KERNEL_CUSTOM_CONFIG_FILE="$(BR2_EXTERNAL_CONTRAPASSO_PATH)/board/rgdsplus/linux.config"
+BR2_LINUX_KERNEL_DTS_SUPPORT=y
+BR2_LINUX_KERNEL_INTREE_DTS_NAME="rockchip/rk3568-anbernic-rg-ds-plus"
+BR2_LINUX_KERNEL_NEEDS_HOST_OPENSSL=y
+BR2_LINUX_KERNEL_NEEDS_HOST_LIBELF=y
+
+# Access over the USB cable (NCM gadget, brought up by the board overlay)
+BR2_PACKAGE_DROPBEAR=y
+
+# The boot screen, with how long the boot took (package/contrapasso-splash)
+BR2_PACKAGE_CONTRAPASSO_SPLASH=y
+
+# The GPU: Mesa's Panfrost for the Mali-G52, GBM, EGL and GLES only
+# (package/mesa3d-contrapasso, from burrow)
+BR2_PACKAGE_MESA3D_CONTRAPASSO=y
+
+# The frontend with the RG DS Plus port, and the NES core
+# (package/contrapasso-diatom, package/contrapasso-fceumm)
+BR2_PACKAGE_CONTRAPASSO_DIATOM=y
+# The core stays the exact bytes its hash pins (contrapasso-fceumm.hash): Buildroot
+# strips what it installs, which changed it
+BR2_STRIP_EXCLUDE_FILES="fceumm_libretro.so"
+
+# The TV's clips (local/clips/README.md): H.264 and AAC in MP4, read and
+# decoded by FFmpeg's libavformat and libavcodec with only those, LGPL. The
+# picture's YUV goes to RGB on the GPU and the sound to 16-bit in the TV,
+# so no scaler or resampler. Nothing else of FFmpeg's.
+BR2_PACKAGE_FFMPEG=y
+# BR2_PACKAGE_FFMPEG_FFMPEG is not set
+# BR2_PACKAGE_FFMPEG_SWSCALE is not set
+BR2_PACKAGE_FFMPEG_ENCODERS=""
+BR2_PACKAGE_FFMPEG_DECODERS="h264 aac"
+BR2_PACKAGE_FFMPEG_MUXERS=""
+BR2_PACKAGE_FFMPEG_DEMUXERS="mov"
+BR2_PACKAGE_FFMPEG_PARSERS="h264 aac"
+BR2_PACKAGE_FFMPEG_BSFS=""
+BR2_PACKAGE_FFMPEG_PROTOCOLS="file"
+BR2_PACKAGE_FFMPEG_FILTERS=""
+# BR2_PACKAGE_FFMPEG_INDEVS is not set
+# BR2_PACKAGE_FFMPEG_OUTDEVS is not set
+BR2_PACKAGE_FFMPEG_EXTRACONF="--disable-avdevice --disable-avfilter --disable-swresample --disable-network --disable-iconv --disable-libdrm --disable-zlib"
+
+# The TV (package/contrapasso-tv)
+BR2_PACKAGE_CONTRAPASSO_TV=y
+
+# Images: ext4 root for night one (writable, easy to poke); squashfs for speed
+# once it boots. A FAT boot partition holds the kernel, DTB and boot script.
+BR2_TARGET_ROOTFS_EXT2=y
+BR2_TARGET_ROOTFS_EXT2_4=y
+BR2_TARGET_ROOTFS_EXT2_SIZE="448M"
+# BR2_TARGET_ROOTFS_TAR is not set
+BR2_PACKAGE_HOST_DOSFSTOOLS=y
+BR2_PACKAGE_HOST_GENIMAGE=y
+BR2_PACKAGE_HOST_MTOOLS=y
+# lz4, to compress the kernel for the card (post-image.sh)
+BR2_PACKAGE_HOST_UBOOT_TOOLS=y
+BR2_PACKAGE_HOST_UBOOT_TOOLS_BOOT_SCRIPT=y
+BR2_PACKAGE_HOST_UBOOT_TOOLS_BOOT_SCRIPT_SOURCE="$(BR2_EXTERNAL_CONTRAPASSO_PATH)/board/rgdsplus/boot.cmd"
+
+# The first boot adds the spare root and the data partition over the rest of
+# the card (etc/init.d/data, from burrow): sfdisk writes them, partx tells
+# the kernel, and mkfs.exfat formats the data partition, which fsck.exfat
+# repairs after a power cut left it dirty. The rest of exfatprogs and
+# util-linux's other partition tools are taken out again (post-build.sh).
+BR2_PACKAGE_UTIL_LINUX=y
+BR2_PACKAGE_UTIL_LINUX_BINARIES=y
+BR2_PACKAGE_UTIL_LINUX_PARTX=y
+BR2_PACKAGE_EXFATPROGS=y

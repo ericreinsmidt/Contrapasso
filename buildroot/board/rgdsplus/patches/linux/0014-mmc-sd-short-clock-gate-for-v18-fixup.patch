@@ -1,0 +1,50 @@
+From: xylem
+Subject: [PATCH] mmc: sd: 1 ms, not 10, for the host's side of the 1.8 V fixup
+
+When the card is still at 1.8 V from before a reset, only the host's I/O
+supply switches, but it went through mmc_host_set_uhs_voltage(), which
+holds the clock off for 10 ms (the spec asks 5 around a card's own switch).
+On the RG DS Plus the card is found this way at every boot: U-Boot leaves
+it at 1.8 V in SDR104. 1 ms here.
+---
+--- a/drivers/mmc/core/sd.c	2026-06-27 06:08:18
++++ b/drivers/mmc/core/sd.c	2026-11-17 01:50:18
+@@ -1411,6 +1411,29 @@
+ }
+ 
+ /*
++ * xylem: the host's side of the "still at 1.8 V" fixup below, with the
++ * clock held off for 1 ms rather than mmc_host_set_uhs_voltage()'s 10. The
++ * card isn't switching (it has been at 1.8 V since before the reset), only
++ * the host's I/O supply, so the 5 ms the spec asks around a card's switch
++ * doesn't apply. On the RG DS Plus the card is found this way at every boot:
++ * U-Boot leaves it at 1.8 V, in SDR104.
++ */
++static int mmc_sd_host_to_v18(struct mmc_host *host)
++{
++	u32 clock = host->ios.clock;
++
++	mmc_set_clock(host, 0);
++
++	if (mmc_set_signal_voltage(host, MMC_SIGNAL_VOLTAGE_180))
++		return -EAGAIN;
++
++	mmc_delay(1);
++	mmc_set_clock(host, clock);
++
++	return 0;
++}
++
++/*
+  * Handle the detection and initialisation of a card.
+  *
+  * In the case of a resume, "oldcard" will contain the card
+@@ -1509,7 +1532,7 @@
+ 	if (!v18_fixup_failed && !mmc_host_is_spi(host) && mmc_host_can_uhs(host) &&
+ 	    mmc_sd_card_using_v18(card) &&
+ 	    host->ios.signal_voltage != MMC_SIGNAL_VOLTAGE_180) {
+-		if (mmc_host_set_uhs_voltage(host) ||
++		if (mmc_sd_host_to_v18(host) ||
+ 		    mmc_sd_init_uhs_card(card)) {
+ 			v18_fixup_failed = true;
+ 			mmc_power_cycle(host, ocr);

@@ -1,0 +1,42 @@
+From: xylem
+Subject: [PATCH] rockchip: rk3568: SPL holds the SD card's power, lights the LED
+
+The RG DS Plus switches the SD card's power with GPIO0_A5, active low.
+Left as the SD controller's power-enable function, the controller's init
+drives it high and the card loses power under the SPL: mainline SPL hung
+here before it read u-boot.itb. The SPL now makes it a GPIO held low
+before anything touches the card (U-Boot proper's preboot does the same),
+and lights the top LED amber, so a press shows as soon as the SPL runs.
+---
+--- a/arch/arm/mach-rockchip/rk3568/rk3568.c	2026-11-16 23:50:38
++++ b/arch/arm/mach-rockchip/rk3568/rk3568.c	2026-11-16 23:50:38
+@@ -139,6 +139,29 @@
+ 	/* Enable VO power domain for display */
+ 	writel((PMU_PD_VO_DWN_ENA << 16),
+ 	       PMU_BASE_ADDR + PMU_PWR_GATE_SFTCON);
++
++	/*
++	 * xylem, RG DS Plus: the SD card's power switch (GPIO0_A5, active
++	 * low) as a GPIO held low, before the card is touched. Left as the SD
++	 * controller's power-enable function, the controller's init drives
++	 * it high and cuts the card's power under the SPL. Output value
++	 * first, then the direction, then the mux, so it never blinks.
++	 */
++	writel(0x00200000, 0xfdd60000);		/* GPIO0 DR_L: A5 low */
++	writel(0x00200020, 0xfdd60008);		/* GPIO0 DDR_L: A5 out */
++	writel(0x00f00000, 0xfdc20004);		/* PMU GRF GPIO0A_IOMUX_H: A5 GPIO */
++
++	/*
++	 * xylem, RG DS Plus: the top LED amber (green GPIO0_C4 and red
++	 * GPIO3_B6 together), so a press shows as early as the boot can
++	 * show it. U-Boot's preboot sets the same; Linux turns red off.
++	 */
++	writel(0x00100010, 0xfdd60004);		/* GPIO0 DR_H: C4 high */
++	writel(0x00100010, 0xfdd6000c);		/* GPIO0 DDR_H: C4 out */
++	writel(0x000f0000, 0xfdc20014);		/* PMU GRF GPIO0C_IOMUX_L: C4 GPIO */
++	writel(0x40004000, 0xfe760000);		/* GPIO3 DR_L: B6 high */
++	writel(0x40004000, 0xfe760008);		/* GPIO3 DDR_L: B6 out */
++	writel(0x0f000000, 0xfdc6004c);		/* GRF GPIO3B_IOMUX_H: B6 GPIO */
+ #endif
+ 	return 0;
+ }

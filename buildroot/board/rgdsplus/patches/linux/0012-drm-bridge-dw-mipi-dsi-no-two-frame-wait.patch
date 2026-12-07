@@ -1,0 +1,27 @@
+From: xylem
+Subject: [PATCH] drm/bridge: dw-mipi-dsi: no two-frame wait before the panel's init on Rockchip
+
+The mode set waits two frames after enabling the D-PHY, "before preparing
+the peripheral". The host isn't in video mode yet, though (it goes to
+command mode next, for the panel's init sequence), so it sends no frames
+in that time. On the RG DS Plus it was 39 ms of the first picture.
+---
+--- a/drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi.c	2026-11-17 01:35:46
++++ b/drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi.c	2026-11-17 01:35:46
+@@ -1024,7 +1024,15 @@
+ 
+ 	dw_mipi_dsi_dphy_enable(dsi);
+ 
+-	dw_mipi_dsi_wait_for_two_frames(adjusted_mode);
++	/*
++	 * xylem: no wait for two frames here. The host isn't in video mode yet
++	 * (it switches to command mode next, for the panel's init), so it sends
++	 * no frames in that time: on the RG DS Plus it was 39 ms of the first
++	 * picture, waiting. The panels power up and reset long before (at
++	 * probe, panel-generic-dsi).
++	 */
++	if (!IS_ENABLED(CONFIG_ARCH_ROCKCHIP))
++		dw_mipi_dsi_wait_for_two_frames(adjusted_mode);
+ 
+ 	/* Switch to cmd mode for panel-bridge pre_enable & panel prepare */
+ 	dw_mipi_dsi_set_mode(dsi, 0);

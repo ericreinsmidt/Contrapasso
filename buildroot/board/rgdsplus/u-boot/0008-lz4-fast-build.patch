@@ -1,0 +1,26 @@
+From: xylem
+Subject: [PATCH] lib: build LZ4 for speed, with builtins
+
+U-Boot builds with -Os and -fno-builtin, and LZ4's inner loop copies in
+fixed 8- and 16-byte chunks with memcpy: without builtins each one is a
+real function call. On the RG DS Plus, unpacking the 14 MB kernel took
+387 ms (37 MB/s), more than reading it uncompressed saved. Built with -O2
+and builtins, those copies are plain loads and stores. And not with
+-mstrict-align, which arm64 U-Boot uses for code that runs before the MMU:
+it made LZ4's unaligned 8-byte copies byte by byte (about 60 MB/s; now
+about 234 MB/s). Only the LZ4 code changes.
+---
+--- a/lib/Makefile
++++ b/lib/Makefile
+@@ -89,6 +89,11 @@
+ obj-$(CONFIG_$(PHASE_)LZO) += lzo/
+ obj-$(CONFIG_$(PHASE_)LZMA) += lzma/
+ obj-$(CONFIG_$(PHASE_)LZ4) += lz4_wrapper.o
++# xylem: LZ4 unpacks the kernel; speed over size, and inline memcpy. Not
++# strict alignment: arm64 U-Boot builds with -mstrict-align (for code that
++# runs before the MMU), which makes LZ4's unaligned 8-byte copies byte by
++# byte. By booti the MMU and caches are on.
++CFLAGS_lz4_wrapper.o += -O2 -fbuiltin -mno-strict-align
+
+ obj-$(CONFIG_$(PHASE_)LIB_RATIONAL) += rational.o
+

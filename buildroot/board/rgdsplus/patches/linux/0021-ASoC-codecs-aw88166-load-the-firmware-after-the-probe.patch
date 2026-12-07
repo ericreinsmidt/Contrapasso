@@ -1,0 +1,86 @@
+From: burrow
+Subject: [PATCH] ASoC: codecs: aw88166: load the firmware after the probe
+
+Loading the ACF file and writing the DSP firmware and settings over I2C
+takes about 185 ms an amp. The component probe did it, and the kernel waits
+for every probe, asynchronous ones too, before it mounts root: on the RG DS
+Plus, with two amps, root was mounted about 370 ms later (init 0.40 s to
+1.05 s from U-Boot's start).
+
+Queue the load from the probe instead, so the card registers at once. The
+amp stays off until fw_status says the load is through (aw88166_start()
+already checks), and if a stream was started in the meantime, the work
+starts the amp when it's done.
+
+Applies on top of ROCKNIX's "start the amp once the bit clock runs".
+---
+--- a/sound/soc/codecs/aw88166.c	2026-11-18 14:17:57
++++ b/sound/soc/codecs/aw88166.c	2026-11-18 14:17:57
+@@ -22,6 +22,8 @@
+ 	struct mutex lock;
+ 	struct gpio_desc *reset_gpio;
+ 	struct delayed_work start_work;
++	struct work_struct fw_work;
++	bool streaming;
+ 	struct regmap *regmap;
+ 	struct aw_container *aw_cfg;
+ 
+@@ -1226,6 +1228,7 @@
+ 	struct aw88166 *aw88166 = snd_soc_component_get_drvdata(dai->component);
+ 
+ 	/* called from trigger, once the CPU DAI is driving the bit clock */
++	WRITE_ONCE(aw88166->streaming, !mute);
+ 	if (!mute)
+ 		queue_delayed_work(system_dfl_wq, &aw88166->start_work,
+ 				   AW88166_START_WORK_DELAY_MS);
+@@ -1651,24 +1654,44 @@
+ 	{"AIF_TX", NULL, "ADC Input"},
+ };
+ 
++/*
++ * Loading the ACF file and writing the DSP firmware and its settings over
++ * I2C takes about 185 ms an amp. Done in the component probe, it held up
++ * the root mount (the kernel waits for every probe before mounting root) by
++ * about 370 ms on a board with two. So the probe only queues it, and the
++ * card comes up at once; the amp stays off until fw_status says the load is
++ * through. If a stream started in the meantime, start the amp now.
++ */
++static void aw88166_fw_work(struct work_struct *work)
++{
++	struct aw88166 *aw88166 = container_of(work, struct aw88166, fw_work);
++
++	if (aw88166_request_firmware_file(aw88166)) {
++		dev_err(aw88166->aw_pa->dev, "firmware load failed\n");
++		return;
++	}
++
++	if (READ_ONCE(aw88166->streaming))
++		queue_delayed_work(system_dfl_wq, &aw88166->start_work,
++				   AW88166_START_WORK_DELAY_MS);
++}
++
+ static int aw88166_codec_probe(struct snd_soc_component *component)
+ {
+ 	struct aw88166 *aw88166 = snd_soc_component_get_drvdata(component);
+-	int ret;
+ 
+ 	INIT_DELAYED_WORK(&aw88166->start_work, aw88166_startup_work);
++	INIT_WORK(&aw88166->fw_work, aw88166_fw_work);
++	queue_work(system_dfl_wq, &aw88166->fw_work);
+ 
+-	ret = aw88166_request_firmware_file(aw88166);
+-	if (ret)
+-		dev_err(aw88166->aw_pa->dev, "%s failed\n", __func__);
+-
+-	return ret;
++	return 0;
+ }
+ 
+ static void aw88166_codec_remove(struct snd_soc_component *aw_codec)
+ {
+ 	struct aw88166 *aw88166 = snd_soc_component_get_drvdata(aw_codec);
+ 
++	cancel_work_sync(&aw88166->fw_work);
+ 	cancel_delayed_work_sync(&aw88166->start_work);
+ }
+ 

@@ -1,0 +1,52 @@
+From: xylem
+Subject: [PATCH] ext4: read the orphan file's blocks together at mount
+
+ext4_init_orphan_info() reads the orphan file one block at a time, each
+read waiting for the one before. On the RG DS Plus's root (1 KiB blocks,
+an orphan file of 55) that was 7 ms of every mount, the largest part of
+it. Start all the reads under one plug first; the file is in one piece,
+so they merge, and the existing loop finds the blocks read or in flight.
+---
+--- a/fs/ext4/orphan.c	2026-11-17 10:41:05.645345801 +0000
++++ b/fs/ext4/orphan.c	2026-11-17 10:41:05.652996228 +0000
+@@ -4,6 +4,7 @@
+ #include <linux/fs.h>
+ #include <linux/quotaops.h>
+ #include <linux/buffer_head.h>
++#include <linux/blkdev.h>
+ 
+ #include "ext4.h"
+ #include "ext4_jbd2.h"
+@@ -575,6 +576,7 @@
+ 	__le32 *bdata;
+ 	int inodes_per_ob = ext4_inodes_per_orphan_block(sb);
+ 	struct ext4_orphan_block_tail *ot;
++	struct blk_plug plug;
+ 	ino_t orphan_ino = le32_to_cpu(EXT4_SB(sb)->s_es->s_orphan_file_inum);
+ 
+ 	if (!ext4_has_feature_orphan_file(sb))
+@@ -603,6 +605,24 @@
+ 		ret = -ENOMEM;
+ 		goto out_put;
+ 	}
++	/*
++	 * xylem: start every block's read before waiting on the first. The
++	 * loop below reads them one at a time, each waiting for the one
++	 * before: 55 blocks of 1 KiB on the RG DS Plus's root, 7 ms of every
++	 * mount. Under one plug the reads go out together (the file is in one
++	 * piece, so they merge), and the loop finds them read or in flight.
++	 */
++	blk_start_plug(&plug);
++	for (i = 0; i < oi->of_blocks; i++) {
++		struct buffer_head *bh = ext4_getblk(NULL, inode, i, 0);
++
++		if (IS_ERR_OR_NULL(bh))
++			break;
++		if (!ext4_buffer_uptodate(bh))
++			ext4_read_bh_lock(bh, REQ_META | REQ_PRIO, false);
++		brelse(bh);
++	}
++	blk_finish_plug(&plug);
+ 	for (i = 0; i < oi->of_blocks; i++) {
+ 		oi->of_binfo[i].ob_bh = ext4_bread(NULL, inode, i, 0);
+ 		if (IS_ERR(oi->of_binfo[i].ob_bh)) {

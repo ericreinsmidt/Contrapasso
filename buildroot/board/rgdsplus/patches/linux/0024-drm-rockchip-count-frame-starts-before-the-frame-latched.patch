@@ -1,0 +1,231 @@
+From: burrow
+Subject: [PATCH] drm/rockchip: count frame starts that come before the frame latched (debug)
+
+A debugging aid for patch 0005's wait for flip_done, off unless
+CONFIG_DRM_ROCKCHIP_LATCH_DEBUG is set (burrow ships it off).
+
+The VOP2 interrupt handler already holds a flip's event back when a frame
+starts with the port's CFG_DONE bit still set; with the option, it counts
+each such frame start, by CRTC. Each is a vblank that a wait for the vblank
+counter alone (the commit tail before 0005) would have taken for the new
+frame's, letting the old buffers go while the VOP still read them. The
+commit tail reads the count as it starts (the commits before it have had
+their events by then) and again after flip_done, and logs each commit that
+met one, ratelimited, with running counts; those that took a framebuffer off
+a plane (a program's exit, an RmFB), whose buffers are then unmapped, are
+counted apart. Whether a commit takes one off is read as the tail starts,
+before hw_done, after which a nonblocking commit's new plane states can be
+the next commit's and freed with it.
+
+And each buffer unmapped from the display's IOMMU is logged with its
+address and size (a hundred a second at most), so a page fault's address can
+be matched to a buffer just freed (cause 1) or to none (the IOMMU's own
+erratum, patch 0022's).
+---
+--- a/drivers/gpu/drm/rockchip/Kconfig	2026-11-20 15:55:12
++++ b/drivers/gpu/drm/rockchip/Kconfig	2026-11-20 15:55:19
+@@ -148,4 +148,20 @@
+ 	  This selects support for Rockchip SoC specific extensions
+ 	  for the RK3066 HDMI driver. If you want to enable
+ 	  HDMI on RK3066 based SoC, you should select this option.
++
++config DRM_ROCKCHIP_LATCH_DEBUG
++	bool "Count frame starts that come before the new frame latched"
++	depends on DRM_ROCKCHIP
++	help
++	  A debugging aid. The VOP2 interrupt handler counts each frame
++	  start that comes with a flip's event waiting while the new frame
++	  hasn't latched yet (its port's CFG_DONE bit still set): a vblank
++	  that a wait for the vblank counter alone would have taken for the
++	  new frame's, freeing the old buffers while the display controller
++	  still read them. Each commit that met one is logged, ratelimited,
++	  with running counts, those taking a framebuffer off a plane apart.
++	  And each buffer unmapped from the display's IOMMU is logged with
++	  its address and size, to match against a page fault's address.
++
++	  If unsure, say N.
+ endif
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_drv.h	2026-11-20 15:55:12
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_drv.h	2026-11-20 15:55:24
+@@ -108,4 +108,25 @@
+ 	return container_of(encoder, struct rockchip_encoder, encoder);
+ }
+ 
++/*
++ * burrow, CONFIG_DRM_ROCKCHIP_LATCH_DEBUG: frame starts that came with a
++ * flip's event waiting and the new frame not latched yet (its port's
++ * CFG_DONE bit still set), by CRTC index, counted by the VOP2 interrupt
++ * handler: each is a vblank a wait for the vblank counter alone would have
++ * taken for the new frame's (rockchip_drm_fb.c logs them)
++ */
++#ifdef CONFIG_DRM_ROCKCHIP_LATCH_DEBUG
++extern atomic_t rockchip_early_frame_starts[ROCKCHIP_MAX_CRTC];
++
++static inline void rockchip_count_early_frame_start(struct drm_crtc *crtc)
++{
++	if (drm_crtc_index(crtc) < ROCKCHIP_MAX_CRTC)
++		atomic_inc(&rockchip_early_frame_starts[drm_crtc_index(crtc)]);
++}
++#else
++static inline void rockchip_count_early_frame_start(struct drm_crtc *crtc)
++{
++}
++#endif
++
+ #endif /* _ROCKCHIP_DRM_DRV_H_ */
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_fb.c	2026-11-20 15:58:13
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_fb.c	2026-11-20 15:58:13
+@@ -155,10 +155,90 @@
+ 		complete_all(&state->fake_commit->flip_done);
+ }
+ 
++#ifdef CONFIG_DRM_ROCKCHIP_LATCH_DEBUG
++/*
++ * burrow: to see the race the wait above is there for. The VOP2 interrupt
++ * handler counts, by CRTC, each frame start that came with a flip's event
++ * waiting and the new frame not latched yet: a vblank that a wait for the
++ * vblank counter alone would have taken for the new frame's. A commit's
++ * share is what the count rose by between its start (the commits before it
++ * have had their events by then) and its flip_done, and each commit that
++ * met one is logged, those that took a framebuffer off a plane (a program's
++ * exit, an RmFB), whose buffers are then unmapped, counted apart.
++ */
++atomic_t rockchip_early_frame_starts[ROCKCHIP_MAX_CRTC];
++static atomic_t rockchip_early_commits, rockchip_early_commits_off;
++
++/*
++ * Whether a commit takes a framebuffer off a plane: read as the commit tail
++ * starts, before hw_done, after which a nonblocking commit's new plane
++ * states can belong to the next commit and be freed with it
++ */
++static bool rockchip_commit_takes_fb_off(struct drm_atomic_state *state)
++{
++	struct drm_plane_state *old_plane_state, *new_plane_state;
++	struct drm_plane *plane;
++	int i;
++
++	for_each_oldnew_plane_in_state(state, plane, old_plane_state,
++				       new_plane_state, i)
++		if (old_plane_state->fb && !new_plane_state->fb)
++			return true;
++	return false;
++}
++
++static void rockchip_read_early_frame_starts(int counts[ROCKCHIP_MAX_CRTC])
++{
++	int i;
++
++	for (i = 0; i < ROCKCHIP_MAX_CRTC; i++)
++		counts[i] = atomic_read(&rockchip_early_frame_starts[i]);
++}
++
++static void rockchip_note_early_frame_starts(struct drm_device *dev,
++					     struct drm_atomic_state *state,
++					     const int before[ROCKCHIP_MAX_CRTC],
++					     bool taken_off)
++{
++	int i;
++
++	for (i = 0; i < dev->mode_config.num_crtc; i++) {
++		struct drm_crtc *crtc = state->crtcs[i].ptr;
++		int index, early, commits, commits_off;
++
++		if (!crtc || !state->crtcs[i].commit)
++			continue;
++		index = drm_crtc_index(crtc);
++		if (index >= ROCKCHIP_MAX_CRTC)
++			continue;
++		early = atomic_read(&rockchip_early_frame_starts[index]) - before[index];
++		if (early <= 0)
++			continue;
++
++		commits = atomic_inc_return(&rockchip_early_commits);
++		commits_off = taken_off ?
++			atomic_inc_return(&rockchip_early_commits_off) :
++			atomic_read(&rockchip_early_commits_off);
++		dev_info_ratelimited(dev->dev,
++				     "[CRTC:%d:%s] burrow: %d frame start%s before the frame latched%s: %d commits so far, %d of them taking a framebuffer off\n",
++				     crtc->base.id, crtc->name, early,
++				     early == 1 ? "" : "s",
++				     taken_off ? ", a framebuffer taken off" : "",
++				     commits, commits_off);
++	}
++}
++#endif
++
+ static void rockchip_atomic_commit_tail(struct drm_atomic_state *state)
+ {
+ 	struct drm_device *dev = state->dev;
++#ifdef CONFIG_DRM_ROCKCHIP_LATCH_DEBUG
++	bool taken_off = rockchip_commit_takes_fb_off(state);
++	int early_before[ROCKCHIP_MAX_CRTC];
+ 
++	rockchip_read_early_frame_starts(early_before);
++#endif
++
+ 	drm_atomic_helper_commit_modeset_disables(dev, state);
+ 
+ 	drm_atomic_helper_commit_crtc_enable(dev, state);
+@@ -174,6 +254,9 @@
+ 	drm_atomic_helper_commit_hw_done(state);
+ 
+ 	rockchip_wait_for_flip_done(dev, state);
++#ifdef CONFIG_DRM_ROCKCHIP_LATCH_DEBUG
++	rockchip_note_early_frame_starts(dev, state, early_before, taken_off);
++#endif
+ 
+ 	drm_atomic_helper_cleanup_planes(dev, state);
+ }
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_gem.c	2026-11-20 15:55:12
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_gem.c	2026-11-20 15:55:48
+@@ -6,6 +6,7 @@
+ 
+ #include <linux/dma-buf.h>
+ #include <linux/iommu.h>
++#include <linux/ratelimit.h>
+ #include <linux/vmalloc.h>
+ 
+ #include <drm/drm.h>
+@@ -66,6 +67,20 @@
+ 	struct drm_device *drm = rk_obj->base.dev;
+ 	struct rockchip_drm_private *private = drm->dev_private;
+ 
++#ifdef CONFIG_DRM_ROCKCHIP_LATCH_DEBUG
++	/*
++	 * burrow: each buffer unmapped, to match against the address of an
++	 * IOMMU page fault after it (a hundred a second at most: a program's
++	 * exit frees a handful)
++	 */
++	{
++		static DEFINE_RATELIMIT_STATE(unmaps, HZ, 100);
++
++		if (__ratelimit(&unmaps))
++			drm_info(drm, "burrow: unmapping %pad, %zu bytes\n",
++				 &rk_obj->dma_addr, rk_obj->size);
++	}
++#endif
+ 	iommu_unmap(private->domain, rk_obj->dma_addr, rk_obj->size);
+ 
+ 	mutex_lock(&private->mm_lock);
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c	2026-11-20 15:55:12
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop2.c	2026-11-20 15:55:38
+@@ -2245,6 +2245,9 @@
+ 				drm_crtc_send_vblank_event(crtc, vp->event);
+ 				vp->event = NULL;
+ 				drm_crtc_vblank_put(crtc);
++			} else {
++				/* burrow: (counted with LATCH_DEBUG) */
++				rockchip_count_early_frame_start(crtc);
+ 			}
+ 		}
+ 		spin_unlock(&crtc->dev->event_lock);
+@@ -2301,6 +2304,9 @@
+ 						drm_crtc_send_vblank_event(crtc, vp->event);
+ 						vp->event = NULL;
+ 						drm_crtc_vblank_put(crtc);
++					} else {
++						/* burrow: (counted with LATCH_DEBUG) */
++						rockchip_count_early_frame_start(crtc);
+ 					}
+ 				}
+ 				spin_unlock(&crtc->dev->event_lock);

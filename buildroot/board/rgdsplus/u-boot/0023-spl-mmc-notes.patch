@@ -1,0 +1,70 @@
+From: xylem
+Subject: [PATCH] spl: notes on the card read (development)
+
+Counter marks around the SPL's card setup and u-boot.itb read, and the
+card's mode and clock with the SD controller's and CRU's clock registers,
+as words at 0x3003fe00 (the end of the last ramoops record, left alone by a
+warm reset), read back from Linux with devmem.
+---
+--- a/common/spl/spl_mmc.c	2026-11-16 23:59:44
++++ b/common/spl/spl_mmc.c	2026-11-16 23:59:44
+@@ -339,7 +339,23 @@
+ void spl_mmc_clear_cache(void)
+ {
+ 	mmc = NULL;
++}
++
++/*
++ * xylem, development: notes on the SPL's card read, as 32-bit words at
++ * 0x3003fe00 (the end of the last ramoops record, which a warm reset leaves
++ * alone), read back from Linux with devmem: counter marks, the card's mode
++ * and clock, and the SD controller's and CRU's clock registers.
++ */
++static inline u32 xylem_count(void)
++{
++	u64 count;
++
++	asm volatile("isb; mrs %0, cntpct_el0" : "=r"(count));
++	return (u32)count;
+ }
++
++#define XYLEM_NOTE(i, v)	(*(volatile u32 *)(0x3003fe00UL + 4 * (i)) = (u32)(v))
+ 
+ int spl_mmc_load(struct spl_image_info *spl_image,
+ 		 struct spl_boot_device *bootdev,
+@@ -356,12 +372,27 @@
+ 	mmc_dev = spl_mmc_get_device_index(bootdev->boot_device);
+ 	log_debug("boot_device=%d, mmc_dev=%d\n", bootdev->boot_device,
+ 		  mmc_dev);
++	XYLEM_NOTE(0, 0x584e4f54);
++	XYLEM_NOTE(1, xylem_count());
+ 	if (!mmc || spl_mmc_get_mmc_devnum(mmc) != mmc_dev) {
+ 		ret = spl_mmc_find_device(&mmc, mmc_dev);
+ 		if (ret)
+ 			return ret;
++		XYLEM_NOTE(2, xylem_count());
+ 
+ 		ret = mmc_init(mmc);
++		XYLEM_NOTE(3, xylem_count());
++		XYLEM_NOTE(5, mmc->clock);
++		XYLEM_NOTE(6, mmc->bus_width);
++		XYLEM_NOTE(7, mmc->selected_mode);
++		XYLEM_NOTE(8, *(volatile u32 *)0xfe2b0008UL);	/* CLKDIV */
++		XYLEM_NOTE(9, *(volatile u32 *)0xfe2b0000UL);	/* CTRL */
++		XYLEM_NOTE(10, *(volatile u32 *)0xfdd20178UL);	/* CRU CLKSEL_CON30 */
++		XYLEM_NOTE(11, *(volatile u32 *)0xfdd20040UL);	/* GPLL_CON0 */
++		XYLEM_NOTE(12, *(volatile u32 *)0xfdd20044UL);	/* GPLL_CON1 */
++		XYLEM_NOTE(13, *(volatile u32 *)0xfdd20060UL);	/* CPLL_CON0 */
++		XYLEM_NOTE(14, *(volatile u32 *)0xfdd20064UL);	/* CPLL_CON1 */
++		XYLEM_NOTE(15, mmc->card_caps);
+ 		if (ret) {
+ 			mmc = NULL;
+ 			printf("spl: mmc init failed with error: %d\n", ret);
+@@ -407,6 +438,7 @@
+ 		ret = mmc_load_image_raw_sector(spl_image, bootdev, mmc,
+ 						raw_sect +
+ 						spl_mmc_raw_uboot_offset(part));
++		XYLEM_NOTE(4, xylem_count());
+ 		if (!ret)
+ 			return 0;
+ #endif

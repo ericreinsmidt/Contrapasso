@@ -1,0 +1,128 @@
+From: plastron
+Subject: [PATCH] drm/rockchip: first mode-set from a work item, not from bind
+
+drm_client_setup() does the first mode-set, which on a MIPI DSI panel is its
+whole power-on sequence: resets, init commands and fixed delays. The RG DS
+Plus has two such panels, about 0.6 s each with stock's 255 ms waits after
+sleep-out and display-on. From rockchip_drm_bind(), every later probe and
+the root mount waited for them (the SD card wasn't even detected until the
+panels were done). From a work item, the panels power up while the rest of
+the boot carries on.
+
+plastron's patch for the GKD Pixel 2, plus one line: the work item logs
+"xylem: panels on" when the mode-set (the panels' power-up) is done, which
+xylem-splash reads for its boot-time readout. Its note: it's meant for
+kernels without fbcon, since fbcon does the mode-set in its console takeover
+under the console lock, and the kernel opens /dev/console just before init.
+xylem keeps fbcon for now (no UART, so the on-screen console is the debug
+view), so expect some of the panels' time to still land before init.
+
+xylem, 2026-11-17: the restore after drm_client_setup() only runs when no
+CRTC is active yet. On the RG DS Plus a mode-set already lights both panels
+as fbdev sets up, and the restore's second commit changed nothing but
+waited another frame (16 ms) before "panels on".
+---
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_drv.c	2026-11-17 11:04:48.616205302 +0000
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_drv.c	2026-11-17 11:04:48.625302327 +0000
+@@ -19,6 +19,8 @@
+ 
+ #include <drm/clients/drm_client_setup.h>
+ #include <drm/drm_drv.h>
++#include <drm/drm_fb_helper.h>
++#include <drm/drm_modeset_lock.h>
+ #include <drm/drm_fbdev_dma.h>
+ #include <drm/drm_gem_dma_helper.h>
+ #include <drm/drm_of.h>
+@@ -142,6 +144,51 @@
+ 	iommu_domain_free(private->domain);
+ }
+ 
++/*
++ * The first mode-set powers the panel up, and on a MIPI DSI panel that is its
++ * whole power-on sequence: resets, init commands and fixed delays, the better
++ * part of a second. drm_client_setup() did it from bind, so every later probe
++ * and the root mount waited. From a work item, the panel powers up while the
++ * rest of boot carries on, and userspace finds it already on.
++ *
++ * With fbcon, the mode-set happens in its console takeover, under the console
++ * lock, which also held up init (the kernel opens /dev/console just before
++ * starting it). So this is meant for kernels without fbcon, where nothing
++ * else would set fbdev's mode: the work item sets it, with no lock but DRM's,
++ * and without force, so it never overrides userspace that got there first.
++ */
++/*
++ * xylem: whether a mode-set already lit the panels. On the RG DS Plus one
++ * does, as fbdev sets up, and a second (the restore below) changed nothing
++ * but waited out another frame, 16 ms, before "panels on". Taking the locks
++ * waits out a mode-set under way.
++ */
++static bool rockchip_drm_crtcs_active(struct drm_device *drm_dev)
++{
++	struct drm_crtc *crtc;
++	bool active = false;
++
++	drm_modeset_lock_all(drm_dev);
++	drm_for_each_crtc(crtc, drm_dev)
++		if (crtc->state && crtc->state->active)
++			active = true;
++	drm_modeset_unlock_all(drm_dev);
++	return active;
++}
++
++static void rockchip_drm_client_setup_work(struct work_struct *work)
++{
++	struct rockchip_drm_private *private =
++		container_of(work, struct rockchip_drm_private, client_setup_work);
++	struct drm_device *drm_dev = private->drm_dev;
++
++	drm_client_setup(drm_dev, NULL);
++	if (drm_dev->fb_helper && !rockchip_drm_crtcs_active(drm_dev))
++		drm_fb_helper_restore_fbdev_mode_unlocked(drm_dev->fb_helper, false);
++	/* xylem: when the panels are lit, for xylem-splash's boot time readout */
++	drm_info(drm_dev, "xylem: panels on\n");
++}
++
+ static int rockchip_drm_bind(struct device *dev)
+ {
+ 	struct drm_device *drm_dev;
+@@ -199,7 +246,9 @@
+ 	if (ret)
+ 		goto err_kms_helper_poll_fini;
+ 
+-	drm_client_setup(drm_dev, NULL);
++	private->drm_dev = drm_dev;
++	INIT_WORK(&private->client_setup_work, rockchip_drm_client_setup_work);
++	schedule_work(&private->client_setup_work);
+ 
+ 	return 0;
+ err_kms_helper_poll_fini:
+@@ -216,7 +265,9 @@
+ static void rockchip_drm_unbind(struct device *dev)
+ {
+ 	struct drm_device *drm_dev = dev_get_drvdata(dev);
++	struct rockchip_drm_private *private = drm_dev->dev_private;
+ 
++	flush_work(&private->client_setup_work);
+ 	drm_dev_unregister(drm_dev);
+ 
+ 	drm_kms_helper_poll_fini(drm_dev);
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_drv.h	2026-11-17 11:04:48.616253136 +0000
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_drv.h	2026-11-17 11:04:48.617753855 +0000
+@@ -9,6 +9,7 @@
+ #ifndef _ROCKCHIP_DRM_DRV_H
+ #define _ROCKCHIP_DRM_DRV_H
+ 
++#include <linux/workqueue.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_gem.h>
+ 
+@@ -69,6 +70,9 @@
+ 	struct device *iommu_dev;
+ 	struct mutex mm_lock;
+ 	struct drm_mm mm;
++	/* The first mode-set runs from here, off the bind path */
++	struct drm_device *drm_dev;
++	struct work_struct client_setup_work;
+ };
+ 
+ struct rockchip_encoder {

@@ -1,0 +1,7 @@
+# contrapasso's own Buildroot packages. Everything else is Buildroot's (busybox,
+# dropbear, util-linux) plus the board overlay.
+source "$BR2_EXTERNAL_CONTRAPASSO_PATH/package/contrapasso-splash/Config.in"
+source "$BR2_EXTERNAL_CONTRAPASSO_PATH/package/mesa3d-contrapasso/Config.in"
+source "$BR2_EXTERNAL_CONTRAPASSO_PATH/package/contrapasso-fceumm/Config.in"
+source "$BR2_EXTERNAL_CONTRAPASSO_PATH/package/contrapasso-diatom/Config.in"
+source "$BR2_EXTERNAL_CONTRAPASSO_PATH/package/contrapasso-tv/Config.in"

@@ -1,0 +1,10 @@
+config BR2_PACKAGE_CONTRAPASSO_DIATOM
+	bool "contrapasso-diatom"
+	depends on BR2_PACKAGE_MESA3D_CONTRAPASSO
+	select BR2_PACKAGE_LIBDRM
+	select BR2_PACKAGE_ZLIB
+	select BR2_PACKAGE_CONTRAPASSO_FCEUMM
+	help
+	  diatom, the libretro frontend (copied from diatom into diatom/),
+	  built with the RG DS Plus port (PORT=rgdsplus). The TV
+	  (contrapasso-tv) starts it.

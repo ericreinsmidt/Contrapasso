@@ -1,0 +1,126 @@
+#!/bin/sh
+# The card's data partition, past the root (board/rgdsplus/genimage.cfg), run
+# by init: start ahead of rcS, stop at shutdown. From burrow's
+# etc/init.d/card, which does the same for its media partition.
+#
+# start mounts the data partition at /data: exFAT, so a computer's card
+# reader can read and write it too, labeled CONTRAPASSO, with the ROMs
+# (/data/roms) and the saves (/data/saves). A freshly written card has no data partition, nor the spare
+# root ahead of it; the first boot adds both over the rest of the card,
+# whatever its size, and formats the data partition. In the background:
+# nothing at boot waits on it (the TV does, for a moment).
+#
+# stop ends a game first, so its saves are written, then unmounts /data, so
+# it's never left half written.
+#
+# Each step's time since the kernel started goes to /tmp/data-times.
+DATA=/data
+
+mark() {
+	read -r uptime _ < /proc/uptime
+	echo "$uptime $1" >> /tmp/data-times
+}
+
+# The partition with this GPT name, in $found (empty if there's none): from
+# sysfs alone, with nothing read from the card and no process started
+find_partition() {
+	found=
+	for uevent in /sys/class/block/mmcblk*p*/uevent; do
+		[ -r "$uevent" ] || continue
+		while read -r line; do
+			if [ "$line" = "PARTNAME=$1" ]; then
+				found=${uevent%/uevent}
+				found=/dev/${found##*/}
+				return
+			fi
+		done < "$uevent"
+	done
+}
+
+# The first boot: the spare root (the same size as root, with a fixed
+# PARTUUID for a boot script to root on, kept for an updater to come) and
+# the data partition after the root, on 4 MiB boundaries (the card's erase
+# blocks), numbered after it. The image's backup GPT is at the end of the
+# image, not the card, so it moves to the card's end first; root is mounted,
+# so the kernel won't read the whole table again, and is told of the two new
+# partitions instead. 32 KB clusters, as burrow's: Linux reads a folder a
+# whole cluster at a time, and mkfs.exfat's own choice for a big card is
+# 128 KB.
+data_create() {
+	find_partition rootfs
+	root=$found
+	[ -n "$root" ] || return 1
+	card=${root%p*}
+	read -r start < /sys/class/block/${root##*/}/start
+	read -r size < /sys/class/block/${root##*/}/size
+	read -r number < /sys/class/block/${root##*/}/partition
+	spare=$(( (start + size + 8191) / 8192 * 8192 ))
+	spare_size=$(( (size + 8191) / 8192 * 8192 ))
+	echo "data: first boot, adding the spare root and the data partition" > /dev/kmsg
+	sfdisk --quiet --relocate gpt-bak-std "$card" &&
+	printf '%s\n' \
+		"start=$spare, size=$spare_size, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, uuid=c0a7a2a5-5e0b-4b1d-9f2e-726f6f742d62, name=root-b" \
+		"start=$((spare + spare_size)), type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name=data" |
+		sfdisk --quiet --append --no-reread "$card" &&
+	partx --add --nr $((number + 1)):$((number + 2)) "$card" &&
+	mkfs.exfat -c 32K -L CONTRAPASSO "${card}p$((number + 2))" > /dev/null || {
+		echo "data: couldn't add the data partition" > /dev/kmsg
+		return 1
+	}
+	found=${card}p$((number + 2))
+	echo "data: $found formatted as exFAT, label CONTRAPASSO" > /dev/kmsg
+	mark data-made
+}
+
+# A data partition not unmounted cleanly (a flat battery, a pulled card) is
+# checked and repaired before it's mounted: Linux won't, and once it has
+# mounted a dirty volume the flag stays for good (plastron, 2026-10-02). The
+# flag is bit 1 of VolumeFlags, byte 106 of the boot sector, so a clean boot
+# reads one byte.
+data_start() {
+	find_partition data
+	if [ -z "$found" ]; then
+		data_create || return
+	else
+		flags=$(od -An -tu1 -j106 -N1 "$found")
+		if [ $(( flags & 2 )) -ne 0 ]; then
+			echo "data: $found wasn't unmounted cleanly; checking it" > /dev/kmsg
+			fsck.exfat -p "$found" > /dev/null 2>&1
+		fi
+	fi
+	if ! mount -t exfat -o noatime "$found" $DATA; then
+		# (a first boot cut short between adding the partition and
+		# formatting it: neither its boot sector nor the backup of it,
+		# 12 sectors on, says exFAT, so it was never formatted, and is
+		# now. One that was, and is damaged, is left as it is, for a
+		# computer to repair, with whatever's on it.)
+		[ "$(dd if="$found" bs=1 skip=3 count=5 2> /dev/null)" != EXFAT ] &&
+		[ "$(dd if="$found" bs=1 skip=6147 count=5 2> /dev/null)" != EXFAT ] &&
+		mkfs.exfat -c 32K -L CONTRAPASSO "$found" > /dev/null &&
+		mount -t exfat -o noatime "$found" $DATA || return
+	fi
+	# (its folders, and no Spotlight index of the card on a Mac)
+	mkdir -p $DATA/roms $DATA/saves
+	[ -e $DATA/.metadata_never_index ] || touch $DATA/.metadata_never_index
+	mark data
+}
+
+stop() {
+	killall -TERM contrapasso-tv 2> /dev/null
+	n=0
+	while pidof contrapasso-tv diatom > /dev/null && [ $n -lt 100 ]; do
+		usleep 50000
+		n=$((n + 1))
+	done
+	grep -q " $DATA " /proc/mounts && umount $DATA
+}
+
+case "$1" in
+start)
+	data_start &
+	;;
+stop)
+	stop
+	;;
+esac
+exit 0

@@ -1,0 +1,42 @@
+From: xylem
+Subject: [PATCH] arm: dts: rk3568-evb1-v10: the SD card's I/O supply in SPL
+
+The RG DS Plus runs U-Boot on the RK3568 EVB's device tree. For the SPL to
+read u-boot.itb at SDR104 it switches the card's I/O supply (the PMIC's
+LDO5, vccio_sd) to 1.8 V, so the SPL's device tree takes the I2C bus, its
+pins, the PMIC and that regulator. I2C0 at 400 kHz, as Linux runs it here
+(the EVB tree leaves the 100 kHz default): the PMIC's setup took 5.6 ms.
+---
+--- a/arch/arm/dts/rk3568-evb1-v10-u-boot.dtsi	2026-11-17 00:43:51
++++ b/arch/arm/dts/rk3568-evb1-v10-u-boot.dtsi	2026-11-17 00:43:52
+@@ -4,3 +4,30 @@
+  */
+ 
+ #include "rk356x-u-boot.dtsi"
++
++/*
++ * xylem, RG DS Plus: the SPL reads u-boot.itb at SDR104, so it switches the
++ * card's I/O supply (the PMIC's LDO5, vccio_sd) to 1.8 V itself: the I2C
++ * bus, its pins, the PMIC and that regulator in the SPL's device tree.
++ */
++&i2c0 {
++	bootph-pre-ram;
++	/* as Linux runs it here; the EVB tree leaves the 100 kHz default */
++	clock-frequency = <400000>;
++};
++
++&i2c0_xfer {
++	bootph-pre-ram;
++};
++
++&rk809 {
++	bootph-pre-ram;
++
++	regulators {
++		bootph-pre-ram;
++	};
++};
++
++&vccio_sd {
++	bootph-pre-ram;
++};

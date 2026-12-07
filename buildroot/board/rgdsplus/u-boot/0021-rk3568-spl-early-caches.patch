@@ -1,0 +1,47 @@
+From: xylem
+Subject: [PATCH] rockchip: SPL turns the caches on at its start
+
+As u-boot/0002 does for U-Boot proper. The SPL is entered with the MMU and
+caches off, and its driver model setup ran uncached: 13 ms on the RG DS
+Plus. The data cache needs the MMU, so page tables go at 16 MiB, which
+nothing loads into before Linux; the SPL's own enable_caches() then finds
+the cache on and leaves it, and the jump to BL31 turns it off as before.
+---
+--- a/arch/arm/mach-rockchip/spl.c	2026-11-17 00:33:08
++++ b/arch/arm/mach-rockchip/spl.c	2026-11-17 00:33:08
+@@ -16,6 +16,7 @@
+ #include <asm/arch-rockchip/timer.h>
+ #include <asm/global_data.h>
+ #include <asm/io.h>
++#include <asm/system.h>
+ #include <linux/bitops.h>
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+@@ -90,10 +91,27 @@
+ 	return 0;
+ }
+ 
++/*
++ * xylem: the caches on at the start of board_init_f, as u-boot/0002 does for
++ * U-Boot proper. The SPL is entered with the MMU and caches off, and its
++ * driver model setup ran uncached: 13 ms on the RG DS Plus. The data cache
++ * needs the MMU, so page tables go at 16 MiB, which nothing loads into before
++ * Linux. enable_caches() below then finds the cache on and leaves it.
++ */
++static void xylem_spl_early_caches(void)
++{
++	icache_enable();
++	gd->arch.tlb_addr = 0x01000000;
++	gd->arch.tlb_size = PGTABLE_SIZE;
++	memset((void *)gd->arch.tlb_addr, 0, gd->arch.tlb_size);
++	dcache_enable();
++}
++
+ void board_init_f(ulong dummy)
+ {
+ 	int ret;
+ 
++	xylem_spl_early_caches();
+ 	board_early_init_f();
+ 
+ 	ret = spl_early_init();

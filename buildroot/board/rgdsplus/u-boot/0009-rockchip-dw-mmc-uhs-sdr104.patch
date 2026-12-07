@@ -1,0 +1,556 @@
+From: xylem
+Subject: [PATCH] mmc: dw_mmc, rockchip_dw_mmc: UHS-I SDR104 on the RK3568
+
+U-Boot read the kernel at SD high speed, 50 MHz at 3.3 V, about 24 MB/s.
+Linux runs the same card at SDR104, 150 MHz at 1.8 V. U-Boot's dw_mmc had
+none of what UHS takes; this adds it, following Linux's dw_mmc and
+dw_mmc-rockchip:
+
+- CMD11 goes out with VOLT_SWITCH, with the low-power clock stop off, and
+  may end on the voltage-switch interrupt. Clock updates carry VOLT_SWITCH
+  until the clock is back at 1.8 V, and the clock now really stops while
+  the core switches the supply (clk_disable was ignored).
+- UHS_REG's 1.8 V bit, and the IO supply set only when the signal voltage
+  changes (it was switched off and on at every set_ios).
+- DAT0 polling (wait_dat0), which the voltage switch checks.
+- Tuning: the sampling phase through the platform, the middle of the
+  longest good window, a short data timeout while tuning. A failed DMA
+  read no longer waits a second for the DMA nor reports success.
+- Rockchip RK3568 sdmmc0: the CRU phase registers (drive 180 degrees in
+  SDR104), the vccio3 IO domain in the PMU GRF, and the SDR104 capability
+  when the device tree has sd-uhs-sdr104.
+
+Development: the tuning window and time go in the environment as mmc_tune.
+---
+--- a/include/dwmmc.h	2026-11-16 23:22:39.802937908 +0000
++++ b/include/dwmmc.h	2026-11-17 00:07:12.994645323 +0000
+@@ -41,6 +41,7 @@
+ #define DWMCI_VERID		0x06c
+ #define DWMCI_HCON		0x070
+ #define DWMCI_UHS_REG		0x074
++#define DWMCI_UHS_VOLT_18	BIT(0)
+ #define DWMCI_BMOD		0x080
+ #define DWMCI_PLDMND		0x084
+ #define DWMCI_DATA		0x200
+@@ -104,6 +105,7 @@
+ #define DWMCI_CMD_ABORT_STOP	BIT(14)
+ #define DWMCI_CMD_PRV_DAT_WAIT	BIT(13)
+ #define DWMCI_CMD_UPD_CLK	BIT(21)
++#define DWMCI_CMD_VOLT_SWITCH	BIT(28)
+ #define DWMCI_CMD_USE_HOLD_REG	BIT(29)
+ #define DWMCI_CMD_START		BIT(31)
+ 
+@@ -230,6 +232,22 @@
+ 	bool fifo_mode;
+ 	bool dma_64bit_address;
+ 	const struct dwmci_idmac_regs *regs;
++
++	/*
++	 * xylem: UHS-I (SD at 1.8 V, tuned). @set_sample_phase is the
++	 * platform's sampling clock phase, for tuning; @set_io_voltage
++	 * switches the pins' IO domain, before the supply rises to 3.3 V and
++	 * after it drops to 1.8 V. @signal_voltage is the voltage the supply
++	 * was last set to (0 for not yet), @volt_switch is true from CMD11
++	 * until the clock comes back at 1.8 V, @clk_gated while the core has
++	 * the clock stopped for the switch.
++	 */
++	int (*set_sample_phase)(struct dwmci_host *host, int degrees);
++	void (*set_io_voltage)(struct dwmci_host *host, bool v18);
++	int num_phases;
++	int signal_voltage;
++	bool volt_switch;
++	bool clk_gated;
+ };
+ 
+ static inline void dwmci_writel(struct dwmci_host *host, int reg, u32 val)
+--- a/drivers/mmc/dw_mmc.c	2026-11-16 23:22:39.800221888 +0000
++++ b/drivers/mmc/dw_mmc.c	2026-11-17 00:07:12.994772574 +0000
+@@ -13,6 +13,8 @@
+ #include <memalign.h>
+ #include <mmc.h>
+ #include <dwmmc.h>
++#include <env.h>
++#include <time.h>
+ #include <wait_bit.h>
+ #include <asm/cache.h>
+ #include <linux/delay.h>
+@@ -332,6 +334,45 @@
+ 	return ret;
+ }
+ 
++/*
++ * xylem: stop a DMA read that failed. A read that ends in a CRC error or a
++ * data timeout (a bad sampling phase while tuning) never raises the DMA's
++ * receive interrupt, and dwmci_dma_transfer() would wait a second for it.
++ */
++static void dwmci_dma_abort(struct dwmci_host *host,
++			    struct bounce_buffer *bbstate)
++{
++	dwmci_wait_reset(host, DWMCI_CTRL_FIFO_RESET | DWMCI_CTRL_DMA_RESET);
++	dwmci_writel(host, DWMCI_BMOD,
++		     dwmci_readl(host, DWMCI_BMOD) | DWMCI_BMOD_IDMAC_RESET);
++	dwmci_writel(host, host->regs->idsts, 0xffffffff);
++	dwmci_writel(host, DWMCI_RINTSTS, DWMCI_INTMSK_ALL);
++	bounce_buffer_stop(bbstate);
++}
++
++/*
++ * Tell the CIU about a change to CLKENA or CLKDIV. During a switch to 1.8 V
++ * (from CMD11 until the clock is back) every such command carries
++ * VOLT_SWITCH, as Linux's dw_mmc does.
++ */
++static int dwmci_update_clk(struct dwmci_host *host)
++{
++	u32 cmd = DWMCI_CMD_START | DWMCI_CMD_PRV_DAT_WAIT | DWMCI_CMD_UPD_CLK;
++	int timeout = 10000;
++
++	if (host->volt_switch)
++		cmd |= DWMCI_CMD_VOLT_SWITCH;
++	dwmci_writel(host, DWMCI_CMD, cmd);
++	while (dwmci_readl(host, DWMCI_CMD) & DWMCI_CMD_START) {
++		if (timeout-- < 0) {
++			debug("%s: Timeout!\n", __func__);
++			return -ETIMEDOUT;
++		}
++	}
++
++	return 0;
++}
++
+ static int dwmci_set_transfer_mode(struct dwmci_host *host,
+ 				   struct mmc_data *data)
+ {
+@@ -364,7 +405,7 @@
+ {
+ 	int ret, flags = 0, i;
+ 	u32 retry = 100000;
+-	u32 mask;
++	u32 mask, done = DWMCI_INTMSK_CDONE;
+ 	struct bounce_buffer bbstate;
+ 
+ 	dwmci_wait_while_busy(host, cmd);
+@@ -421,13 +462,27 @@
+ 
+ 	flags |= cmd->cmdidx | DWMCI_CMD_START | DWMCI_CMD_USE_HOLD_REG;
+ 
++	/*
++	 * xylem: CMD11, the switch to 1.8 V signaling. The controller has to
++	 * know (VOLT_SWITCH), the clock must not stop on its own (no low-power
++	 * clock) while the card drives the lines low, and the command may end
++	 * on the voltage-switch interrupt (HTO) rather than command done.
++	 */
++	if (cmd->cmdidx == SD_CMD_SWITCH_UHS18V) {
++		dwmci_writel(host, DWMCI_CLKENA, DWMCI_CLKEN_ENABLE);
++		dwmci_update_clk(host);
++		flags |= DWMCI_CMD_VOLT_SWITCH;
++		host->volt_switch = true;
++		done |= DWMCI_INTMSK_HTO;
++	}
++
+ 	debug("Sending CMD%d\n", cmd->cmdidx);
+ 
+ 	dwmci_writel(host, DWMCI_CMD, flags);
+ 
+ 	for (i = 0; i < retry; i++) {
+ 		mask = dwmci_readl(host, DWMCI_RINTSTS);
+-		if (mask & DWMCI_INTMSK_CDONE) {
++		if (mask & done) {
+ 			if (!data)
+ 				dwmci_writel(host, DWMCI_RINTSTS, mask);
+ 			break;
+@@ -436,9 +491,16 @@
+ 
+ 	if (i == retry) {
+ 		debug("%s: Timeout\n", __func__);
++		if (data && !host->fifo_mode)
++			dwmci_dma_abort(host, &bbstate);
+ 		return -ETIMEDOUT;
+ 	}
+ 
++	if (data && !host->fifo_mode &&
++	    ((mask & (DWMCI_INTMSK_RTO | DWMCI_INTMSK_RE)) ||
++	     ((cmd->resp_type & MMC_RSP_CRC) && (mask & DWMCI_INTMSK_RCRC))))
++		dwmci_dma_abort(host, &bbstate);
++
+ 	if (mask & DWMCI_INTMSK_RTO) {
+ 		/*
+ 		 * Timeout here is not necessarily fatal. (e)MMC cards
+@@ -472,8 +534,13 @@
+ 
+ 	if (data) {
+ 		ret = dwmci_data_transfer(host, data);
+-		if (!host->fifo_mode)
+-			ret = dwmci_dma_transfer(host, data->flags, &bbstate);
++		if (!host->fifo_mode) {
++			if (ret)
++				dwmci_dma_abort(host, &bbstate);
++			else
++				ret = dwmci_dma_transfer(host, data->flags,
++							 &bbstate);
++		}
+ 	}
+ 
+ 	udelay(100);
+@@ -505,24 +572,15 @@
+ 
+ static int dwmci_control_clken(struct dwmci_host *host, bool on)
+ {
+-	const u32 val = on ? DWMCI_CLKEN_ENABLE | DWMCI_CLKEN_LOW_PWR : 0;
+-	const u32 cmd_only_clk = DWMCI_CMD_PRV_DAT_WAIT | DWMCI_CMD_UPD_CLK;
+-	int timeout = 10000;
+-	u32 status;
++	u32 val = on ? DWMCI_CLKEN_ENABLE | DWMCI_CLKEN_LOW_PWR : 0;
+ 
++	/* xylem: no low-power clock stop in the middle of a voltage switch */
++	if (host->volt_switch)
++		val &= ~DWMCI_CLKEN_LOW_PWR;
+ 	dwmci_writel(host, DWMCI_CLKENA, val);
+ 
+ 	/* Inform CIU */
+-	dwmci_writel(host, DWMCI_CMD, DWMCI_CMD_START | cmd_only_clk);
+-	do {
+-		status = dwmci_readl(host, DWMCI_CMD);
+-		if (timeout-- < 0) {
+-			debug("%s: Timeout!\n", __func__);
+-			return -ETIMEDOUT;
+-		}
+-	} while (status & DWMCI_CMD_START);
+-
+-	return 0;
++	return dwmci_update_clk(host);
+ }
+ 
+ /*
+@@ -597,7 +655,34 @@
+ 
+ 	debug("Bus width = %d, clock: %d\n", mmc->bus_width, mmc->clock);
+ 
+-	dwmci_setup_bus(host, mmc->clock);
++	/*
++	 * xylem: the voltage switch stops the clock for 10 ms while the
++	 * supply changes (mmc_switch_voltage). The driver used to ignore
++	 * clk_disable; it now honors it during the switch only, and when the
++	 * clock comes back the controller sees the card release its lines
++	 * and raises the voltage-switch interrupt: the switch is done.
++	 */
++	if (host->volt_switch && mmc->clk_disable) {
++		if (!host->clk_gated) {
++			dwmci_control_clken(host, false);
++			host->clk_gated = true;
++		}
++	} else {
++		dwmci_setup_bus(host, mmc->clock);
++		if (host->clk_gated) {
++			ulong start = timer_get_us();
++
++			dwmci_control_clken(host, true);
++			host->clk_gated = false;
++			while (!(dwmci_readl(host, DWMCI_RINTSTS) &
++				 DWMCI_INTMSK_HTO) &&
++			       timer_get_us() - start < 2000)
++				;
++			dwmci_writel(host, DWMCI_RINTSTS,
++				     DWMCI_INTMSK_HTO | DWMCI_INTMSK_CDONE);
++			host->volt_switch = false;
++		}
++	}
+ 	switch (mmc->bus_width) {
+ 	case 8:
+ 		ctype = DWMCI_CTYPE_8BIT;
+@@ -617,6 +702,10 @@
+ 		regs |= DWMCI_DDR_MODE;
+ 	else
+ 		regs &= ~DWMCI_DDR_MODE;
++	if (mmc->signal_voltage == MMC_SIGNAL_VOLTAGE_180)
++		regs |= DWMCI_UHS_VOLT_18;
++	else
++		regs &= ~DWMCI_UHS_VOLT_18;
+ 
+ 	dwmci_writel(host, DWMCI_UHS_REG, regs);
+ 
+@@ -629,21 +718,34 @@
+ 	}
+ 
+ #if CONFIG_IS_ENABLED(DM_REGULATOR)
+-	if (mmc->vqmmc_supply) {
++	/*
++	 * xylem: set the IO supply only when the signal voltage changes, and
++	 * never switch it off on the way. It used to be switched off, set and
++	 * switched on again at every set_ios, each an I2C exchange with the
++	 * PMIC. The pins' IO domain goes to 3.3 V before the supply rises and
++	 * to 1.8 V after it drops, as Linux's io-domain driver does. A failed
++	 * 3.3 V is only logged, as before; a failed 1.8 V fails the switch.
++	 */
++	if (mmc->vqmmc_supply && mmc->signal_voltage != host->signal_voltage) {
++		bool v18 = mmc->signal_voltage == MMC_SIGNAL_VOLTAGE_180;
+ 		int ret;
+ 
+-		ret = regulator_set_enable_if_allowed(mmc->vqmmc_supply, false);
+-		if (ret)
++		if (!host->signal_voltage)
++			regulator_set_enable_if_allowed(mmc->vqmmc_supply, true);
++		if (!v18) {
++			host->volt_switch = false;
++			if (host->set_io_voltage)
++				host->set_io_voltage(host, false);
++		}
++		ret = regulator_set_value(mmc->vqmmc_supply,
++					  v18 ? 1800000 : 3300000);
++		if (ret && v18)
+ 			return ret;
+-
+-		if (mmc->signal_voltage == MMC_SIGNAL_VOLTAGE_180)
+-			regulator_set_value(mmc->vqmmc_supply, 1800000);
+-		else
+-			regulator_set_value(mmc->vqmmc_supply, 3300000);
+-
+-		ret = regulator_set_enable_if_allowed(mmc->vqmmc_supply, true);
+ 		if (ret)
+-			return ret;
++			debug("%s: vqmmc to 3.3 V: %d\n", __func__, ret);
++		if (v18 && host->set_io_voltage)
++			host->set_io_voltage(host, true);
++		host->signal_voltage = mmc->signal_voltage;
+ 	}
+ #endif
+ 
+@@ -732,9 +834,112 @@
+ 	return dwmci_init(mmc);
+ }
+ 
++/* xylem: DAT0's level, for the voltage switch and busy waits */
++static int dwmci_wait_dat0(struct udevice *dev, int state, int timeout_us)
++{
++	struct mmc *mmc = mmc_get_mmc_dev(dev);
++	struct dwmci_host *host = mmc->priv;
++	ulong start = timer_get_us();
++
++	for (;;) {
++		int high = !(dwmci_readl(host, DWMCI_STATUS) & DWMCI_BUSY);
++
++		if (high == !!state)
++			return 0;
++		if (timer_get_us() - start > timeout_us)
++			return -ETIMEDOUT;
++	}
++}
++
++#if CONFIG_IS_ENABLED(MMC_SUPPORTS_TUNING)
++/* Development: U-Boot proper only (SPL has no environment) */
++static void dwmci_tune_note(const char *info)
++{
++	if (!IS_ENABLED(CONFIG_XPL_BUILD))
++		env_set("mmc_tune", info);
++}
++
++/*
++ * xylem: tune the sampling phase for SDR104, as Linux's dw_mmc-rockchip
++ * does: try num_phases phases around the clock, skip about 20 degrees past
++ * a bad one (bad ones are slow), and sample in the middle of the longest
++ * run of good ones, wrapping around. The data timeout is cut to about 1 ms
++ * while tuning so a phase that sees no data fails fast.
++ *
++ * Development: the window and the time it took go in the environment as
++ * mmc_tune ("first-last/num_phases@degrees,us"), for the command line.
++ */
++static int dwmci_execute_tuning(struct udevice *dev, uint opcode)
++{
++	struct mmc *mmc = mmc_get_mmc_dev(dev);
++	struct dwmci_host *host = mmc->priv;
++	const int n = host->num_phases;
++	ulong start = timer_get_us();
++	int i, best = -1, best_len = 0, degrees;
++	u32 tmout;
++	char info[64];
++	u8 good[360];
++
++	if (!host->set_sample_phase || n <= 0 || n > 360)
++		return -ENOTSUPP;
++
++	tmout = dwmci_readl(host, DWMCI_TMOUT);
++	dwmci_writel(host, DWMCI_TMOUT, ((mmc->clock / 1000) << 8) | 0xff);
++
++	memset(good, 0, sizeof(good));
++	for (i = 0; i < n; ) {
++		host->set_sample_phase(host, DIV_ROUND_UP(i * 360, n));
++		good[i] = !mmc_send_tuning(mmc, opcode);
++		if (good[i] || i == n - 1) {
++			i++;
++		} else {
++			i += DIV_ROUND_UP(20 * n, 360);
++			if (i >= n)
++				i = n - 1;
++		}
++	}
++
++	dwmci_writel(host, DWMCI_TMOUT, tmout);
++
++	/* The longest run of good phases, wrapping around */
++	for (i = 0; i < n; i++) {
++		int len = 0;
++
++		if (!good[i] || good[(i + n - 1) % n])
++			continue;
++		while (len < n && good[(i + len) % n])
++			len++;
++		if (len > best_len) {
++			best = i;
++			best_len = len;
++		}
++	}
++	if (best < 0 && good[0])	/* every phase good */
++		best = 0, best_len = n;
++
++	if (best < 0) {
++		dwmci_tune_note("none");
++		return -EIO;
++	}
++
++	degrees = DIV_ROUND_UP(((best + best_len / 2) % n) * 360, n);
++	host->set_sample_phase(host, degrees);
++
++	snprintf(info, sizeof(info), "%d-%d/%d@%d,%lu", best,
++		 (best + best_len - 1) % n, n, degrees, timer_get_us() - start);
++	dwmci_tune_note(info);
++
++	return 0;
++}
++#endif
++
+ const struct dm_mmc_ops dm_dwmci_ops = {
+ 	.send_cmd	= dwmci_send_cmd,
+ 	.set_ios	= dwmci_set_ios,
++	.wait_dat0	= dwmci_wait_dat0,
++#if CONFIG_IS_ENABLED(MMC_SUPPORTS_TUNING)
++	.execute_tuning	= dwmci_execute_tuning,
++#endif
+ };
+ 
+ #else
+--- a/drivers/mmc/rockchip_dw_mmc.c	2026-11-16 23:22:39.801492397 +0000
++++ b/drivers/mmc/rockchip_dw_mmc.c	2026-11-16 23:25:45.335266298 +0000
+@@ -32,8 +32,115 @@
+ 	int fifo_depth;
+ 	bool fifo_mode;
+ 	u32 minmax[2];
++	void __iomem *phase_reg;	/* xylem: CRU drive phase; sample at +4 */
++	u32 phase_boot[2];		/* both as U-Boot found them */
+ };
+ 
++/*
++ * xylem: UHS-I (SDR104) on the RK3568's SD card controller (sdmmc0), the
++ * only one wired up here. The phases are the CRU's SDMMC0_CON0 (drive) and
++ * SDMMC0_CON1 (sample), in the layout Linux's clk-mmc-phase.c writes: a
++ * quarter turn in bits 2:1, then up to 255 fine delays of about 60 ps. The
++ * pins are on IO domain vccio3, switched in the PMU GRF (IO_VSEL0 for
++ * 1.8 V, IO_VSEL1 for 3.3 V, bit 3 each), as Linux's io-domain driver does.
++ */
++#define RK3568_SDMMC0_BASE		0xfe2b0000
++#define RK3568_CRU_SDMMC0_CON0		0x580
++#define RK3568_PMUGRF_IO_VSEL0		0x140
++#define RK3568_PMUGRF_IO_VSEL1		0x144
++#define RK3568_VCCIO3			BIT(3)
++#define ROCKCHIP_MMC_DELAY_SEL		BIT(10)
++#define ROCKCHIP_MMC_DELAYNUM_OFFSET	2
++#define ROCKCHIP_MMC_DELAY_ELEMENT_PSEC	60
++
++static void rockchip_dwmmc_write_phase(struct dwmci_host *host, int sample,
++				       int degrees)
++{
++	struct rockchip_dwmmc_priv *priv = dev_get_priv(host->priv);
++	ulong rate = host->mmc->clock;
++	u32 nineties = degrees / 90, remainder = degrees % 90;
++	u32 delay, raw;
++
++	if (rate < 1000)
++		return;
++	delay = 10000000 * remainder;
++	delay = DIV_ROUND_CLOSEST(delay, (rate / 1000) * 36 *
++				  (ROCKCHIP_MMC_DELAY_ELEMENT_PSEC / 10));
++	delay = min_t(u32, delay, 255);
++
++	raw = (delay ? ROCKCHIP_MMC_DELAY_SEL : 0) |
++	      delay << ROCKCHIP_MMC_DELAYNUM_OFFSET | nineties;
++	writel((0x07ff << 17) | (raw << 1), priv->phase_reg + 4 * sample);
++}
++
++static int rockchip_dwmmc_set_sample_phase(struct dwmci_host *host,
++					   int degrees)
++{
++	rockchip_dwmmc_write_phase(host, 1, degrees % 360);
++
++	return 0;
++}
++
++/*
++ * The drive phase for SDR104 is 180 degrees, Linux's choice for margin on
++ * hold time; the other modes keep the phases U-Boot found, which is what
++ * they ran with before UHS.
++ */
++static int rockchip_dwmmc_clksel(struct dwmci_host *host)
++{
++	struct rockchip_dwmmc_priv *priv = dev_get_priv(host->priv);
++
++	if (host->mmc->selected_mode == UHS_SDR104) {
++		rockchip_dwmmc_write_phase(host, 0, 180);
++	} else {
++		writel(0xffff0000 | priv->phase_boot[0], priv->phase_reg);
++		writel(0xffff0000 | priv->phase_boot[1], priv->phase_reg + 4);
++	}
++
++	return 0;
++}
++
++static void rockchip_dwmmc_set_io_voltage(struct dwmci_host *host, bool v18)
++{
++	void __iomem *pmugrf = syscon_get_first_range(ROCKCHIP_SYSCON_PMUGRF);
++	u32 on = (RK3568_VCCIO3 << 16) | RK3568_VCCIO3;
++	u32 off = RK3568_VCCIO3 << 16;
++
++	if (IS_ERR_OR_NULL(pmugrf))
++		return;
++	writel(v18 ? on : off, pmugrf + RK3568_PMUGRF_IO_VSEL0);
++	writel(v18 ? off : on, pmugrf + RK3568_PMUGRF_IO_VSEL1);
++}
++
++static void rockchip_dwmmc_uhs_init(struct udevice *dev,
++				    struct rockchip_mmc_plat *plat)
++{
++	struct rockchip_dwmmc_priv *priv = dev_get_priv(dev);
++	struct dwmci_host *host = &priv->host;
++	void __iomem *cru;
++
++	if (!IS_ENABLED(CONFIG_ROCKCHIP_RK3568) ||
++	    !CONFIG_IS_ENABLED(MMC_UHS_SUPPORT) ||
++	    (ulong)host->ioaddr != RK3568_SDMMC0_BASE ||
++	    !dev_read_bool(dev, "sd-uhs-sdr104"))
++		return;
++
++	cru = rockchip_get_cru();
++	if (IS_ERR_OR_NULL(cru))
++		return;
++	priv->phase_reg = cru + RK3568_CRU_SDMMC0_CON0;
++	priv->phase_boot[0] = readl(priv->phase_reg) & 0xffff;
++	priv->phase_boot[1] = readl(priv->phase_reg + 4) & 0xffff;
++
++	host->set_sample_phase = rockchip_dwmmc_set_sample_phase;
++	host->set_io_voltage = rockchip_dwmmc_set_io_voltage;
++	host->clksel = rockchip_dwmmc_clksel;
++	host->num_phases = dev_read_u32_default(dev,
++						"rockchip,desired-num-phases",
++						36);
++	plat->cfg.host_caps |= MMC_CAP(UHS_SDR104);
++}
++
+ static uint rockchip_dwmmc_get_mmc_clk(struct dwmci_host *host, uint freq)
+ {
+ 	struct udevice *dev = host->priv;
+@@ -167,6 +274,8 @@
+ 	if (host->buswidth == 8)
+ 		plat->cfg.host_caps |= MMC_MODE_4BIT;
+ 
++	rockchip_dwmmc_uhs_init(dev, plat);
++
+ 	return dwmci_probe(dev);
+ }
+ 

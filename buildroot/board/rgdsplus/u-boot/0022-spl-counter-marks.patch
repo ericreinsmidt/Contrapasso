@@ -1,0 +1,120 @@
+From: xylem
+Subject: [PATCH] spl: counter marks (development)
+
+The counter's low 32 bits in the PMU GRF's spare OS registers 4 to 7 at
+the SPL's steps: its start, the end of its setup, u-boot.itb read, the
+jump to BL31. BL31 restarts the counter before U-Boot, so these are the
+only view of the time before it. Read back from Linux with devmem.
+Finer marks through the SPL's setup go in RAM at 0x3003fe40, and timer5
+runs free from the SPL's start for the boot script to read (xylem.t5=).
+---
+--- a/arch/arm/mach-rockchip/spl.c	2026-11-17 00:33:08
++++ b/arch/arm/mach-rockchip/spl.c	2026-11-17 00:33:08
+@@ -91,7 +91,31 @@
+ 	return 0;
+ }
+ 
++
+ /*
++ * xylem, development: the counter's low 32 bits in the PMU GRF's spare OS
++ * registers 4 to 7 (0xfdc20210..21c) at the SPL's steps, read back from
++ * Linux with devmem. BL31 restarts the counter before U-Boot, so this is
++ * the only view of the time before it.
++ */
++static inline void xylem_spl_mark(int i)
++{
++	u64 count;
++
++	asm volatile("isb; mrs %0, cntpct_el0" : "=r"(count));
++	writel((u32)count, 0xfdc20210UL + 4 * i);
++}
++
++/* xylem, development: finer marks through the setup, in RAM at 0x3003fe40 */
++static inline void xylem_spl_step(int i)
++{
++	u64 count;
++
++	asm volatile("isb; mrs %0, cntpct_el0" : "=r"(count));
++	writel((u32)count, 0x3003fe40UL + 4 * i);
++}
++
++/*
+  * xylem: the caches on at the start of board_init_f, as u-boot/0002 does for
+  * U-Boot proper. The SPL is entered with the MMU and caches off, and its
+  * driver model setup ran uncached: 13 ms on the RG DS Plus. The data cache
+@@ -111,14 +135,28 @@
+ {
+ 	int ret;
+ 
++	xylem_spl_mark(0);
++	/*
++	 * xylem, development: timer5 (0xfe5f00a0, 24 MHz) free-running from
++	 * here. BL31 restarts the generic counter but leaves timer5 alone, so
++	 * U-Boot's boot script reading it (xylem.t5=) gives the time from the
++	 * SPL's start to the counter's restart.
++	 */
++	writel(0, 0xfe5f00b0);
++	writel(0xffffffff, 0xfe5f00a0);
++	writel(0xffffffff, 0xfe5f00a4);
++	writel(1, 0xfe5f00b0);
++
+ 	xylem_spl_early_caches();
+ 	board_early_init_f();
++	xylem_spl_step(0);
+ 
+ 	ret = spl_early_init();
+ 	if (ret) {
+ 		printf("spl_early_init() failed: %d\n", ret);
+ 		hang();
+ 	}
++	xylem_spl_step(1);
+ 	arch_cpu_init();
+ 
+ 	rockchip_stimer_init();
+@@ -128,6 +166,7 @@
+ 	timer_init();
+ #endif
+ #if !defined(CONFIG_TPL) || defined(CONFIG_SPL_RAM)
++	xylem_spl_step(2);
+ 	debug("\nspl:init dram\n");
+ 	ret = dram_init();
+ 	if (ret) {
+@@ -136,6 +175,7 @@
+ 	}
+ 	gd->ram_top = gd->ram_base + get_effective_memsize();
+ 	gd->ram_top = board_get_usable_ram_top(gd->ram_size);
++	xylem_spl_step(3);
+ 
+ 	if (IS_ENABLED(CONFIG_ARM64) && !CONFIG_IS_ENABLED(SYS_DCACHE_OFF)) {
+ 		gd->relocaddr = gd->ram_top;
+@@ -143,11 +183,14 @@
+ 		enable_caches();
+ 	}
+ #endif
++	xylem_spl_step(4);
+ 	preloader_console_init();
++	xylem_spl_mark(1);
+ }
+ 
+ void spl_board_prepare_for_boot(void)
+ {
++	xylem_spl_mark(3);
+ 	if (!IS_ENABLED(CONFIG_ARM64) || CONFIG_IS_ENABLED(SYS_DCACHE_OFF))
+ 		return;
+ 
+--- a/common/spl/spl.c	2026-11-16 23:57:22
++++ b/common/spl/spl.c	2026-11-16 23:57:33
+@@ -766,6 +766,13 @@
+ 
+ 	ret = boot_from_devices(&spl_image, spl_boot_list,
+ 				ARRAY_SIZE(spl_boot_list));
++	/* xylem, development: u-boot.itb read, the counter in PMU GRF OS_REG6 */
++	{
++		u64 count;
++
++		asm volatile("isb; mrs %0, cntpct_el0" : "=r"(count));
++		*(volatile u32 *)0xfdc20218UL = (u32)count;
++	}
+ 	if (ret) {
+ 		if (CONFIG_IS_ENABLED(SHOW_ERRORS))
+ 			printf(PHASE_PROMPT "failed to boot from all boot devices (err=%d)\n",

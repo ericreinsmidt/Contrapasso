@@ -1,0 +1,24 @@
+From: xylem
+Subject: [PATCH] mmc: read the SD card's capabilities at default speed
+
+Once CMD7 has put the card in transfer mode, default speed (25 MHz) is
+allowed, but U-Boot read the SCR and CMD6's status (64 bytes, 1-bit bus)
+at 400 kHz: about 2.6 ms of each card init, in the SPL and in U-Boot.
+---
+--- a/drivers/mmc/mmc.c	2026-11-17 00:47:38
++++ b/drivers/mmc/mmc.c	2026-11-17 00:47:38
+@@ -2744,6 +2744,14 @@
+ 	err = mmc_set_capacity(mmc, mmc_get_blk_desc(mmc)->hwpart);
+ 	if (err)
+ 		return err;
++
++	/*
++	 * xylem: the card is in transfer mode now, where default speed (its
++	 * CSD's rate, 25 MHz) is allowed: read its SD capabilities (the SCR
++	 * and CMD6's status) at that, not at the 400 kHz of identification.
++	 */
++	if (IS_ENABLED(CONFIG_ROCKCHIP_RK3568) && IS_SD(mmc))
++		mmc_set_clock(mmc, mmc->legacy_speed, false);
+ 
+ #if CONFIG_IS_ENABLED(MMC_TINY)
+ 	mmc_set_clock(mmc, mmc->legacy_speed, false);

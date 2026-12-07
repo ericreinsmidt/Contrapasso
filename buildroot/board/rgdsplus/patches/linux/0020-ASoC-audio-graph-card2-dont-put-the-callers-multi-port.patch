@@ -1,0 +1,42 @@
+From: burrow
+Subject: [PATCH] ASoC: audio-graph-card2: don't put the caller's multi port
+
+graph_parse_node() holds a reference to the link's port, released by
+__free() when it returns, and hands that port to graph_parse_node_multi().
+graph_get_next_multi_ep() puts the port it's given before taking the next
+one, so the caller's reference was put twice. Each probe of a card with a
+multi link dropped the port's count by one more, and after a deferred probe
+or two the static node went to zero:
+
+  OF: ERROR: of_node_release() detected bad of_node_put() on
+  /sound-speakers/multi/ports@1/port@0
+  refcount_t: addition on 0; use-after-free.
+
+On the RG DS Plus this is the speakers' card (two aw88166 amps behind a
+multi codec link). Take a reference of our own before walking the ports,
+and put whichever port we end on.
+---
+--- a/sound/soc/generic/audio-graph-card2.c	2026-11-18 14:15:10
++++ b/sound/soc/generic/audio-graph-card2.c	2026-11-18 14:15:10
+@@ -600,6 +600,13 @@
+ 	int ret = -ENOMEM;
+ 	int nm_idx = 0;
+ 	int nm_max = max(dai_link->num_cpus, dai_link->num_codecs);
++
++	/*
++	 * graph_get_next_multi_ep() puts the port it's given and takes the
++	 * next one. The caller still owns its reference to this port, so walk
++	 * the ports on a reference of our own.
++	 */
++	of_node_get(port);
+ 
+ 	/*
+ 	 * create ch_maps if CPU:Codec = N:M
+@@ -651,6 +658,7 @@
+ 		ret = -EINVAL;
+ 
+ multi_err:
++	of_node_put(port);
+ 	return graph_ret(priv, ret);
+ }
+ 

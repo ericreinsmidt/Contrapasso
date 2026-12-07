@@ -1,0 +1,28 @@
+From: xylem
+Subject: [PATCH] blk: no partition devices without the EFI loader
+
+blk_post_probe() binds a partition device for each partition, asking
+part_get_info() for each of 128 partition numbers; for GPT every call reads
+and checks the header and the whole entry table again. On the RG DS Plus
+that was 117 ms of "mmc dev". Only the EFI loader uses the partition
+devices, so make them only when it's built in.
+---
+--- a/drivers/block/blk-uclass.c	2026-11-17 00:00:16.336277259 +0000
++++ b/drivers/block/blk-uclass.c	2026-11-17 00:00:16.450881075 +0000
+@@ -833,7 +833,15 @@
+ 
+ 		part_init(desc);
+ 
+-		if (desc->part_type != PART_TYPE_UNKNOWN &&
++		/*
++		 * xylem: no partition devices. Making them asks part_get_info()
++		 * for each of 128 partition numbers, and for GPT each call reads
++		 * and checks the header and the whole entry table again: 117 ms
++		 * of "mmc dev" on the RG DS Plus. Only the EFI loader uses them,
++		 * and it's off; load and test -e read the table themselves.
++		 */
++		if (IS_ENABLED(CONFIG_EFI_LOADER) &&
++		    desc->part_type != PART_TYPE_UNKNOWN &&
+ 		    part_create_block_devices(dev))
+ 			debug("*** creating partitions failed\n");
+ 	}

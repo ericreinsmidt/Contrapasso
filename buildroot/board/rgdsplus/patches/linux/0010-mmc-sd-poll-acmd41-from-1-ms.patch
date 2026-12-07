@@ -1,0 +1,24 @@
+From: xylem
+Subject: [PATCH] mmc: sd: poll ACMD41 from 1 ms, not 10
+
+After CMD0 the RG DS Plus's SD card answers its first ACMD41 busy and is
+ready at the second (U-Boot sees the same), so the 10 ms first wait was
+10 ms on the way to the root file system at every boot. The wait still
+doubles each time, and the timeout is unchanged.
+---
+--- a/drivers/mmc/core/sd_ops.c	2026-11-17 01:28:11
++++ b/drivers/mmc/core/sd_ops.c	2026-11-17 01:28:11
+@@ -25,7 +25,12 @@
+  * require an increased command timeout to be successfully
+  * initialized.
+  */
+-#define SD_APP_OP_COND_PERIOD_US	(10 * 1000) /* 10ms */
++/*
++ * xylem: poll from 1 ms (the wait doubles each time). After CMD0 the RG DS
++ * Plus's card is busy at the first ACMD41 and ready at the second, so the
++ * 10 ms first wait was 10 ms of every boot.
++ */
++#define SD_APP_OP_COND_PERIOD_US	(1 * 1000) /* 1ms */
+ #define SD_APP_OP_COND_TIMEOUT_MS	2000 /* 2s */
+ 
+ struct sd_app_op_cond_busy_data {

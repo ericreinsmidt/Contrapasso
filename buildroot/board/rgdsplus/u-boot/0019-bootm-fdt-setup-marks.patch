@@ -1,0 +1,100 @@
+From: xylem
+Subject: [PATCH] boot: bootstage marks through the device tree setup (development)
+
+Marks at each step of image_setup_linux() and image_setup_libfdt(), to see
+where U-Boot's 10.5 ms between unpacking the kernel and the jump go.
+---
+--- a/boot/image-board.c	2026-11-17 03:36:42.440569276 +0000
++++ b/boot/image-board.c	2026-11-17 03:36:58.606042064 +0000
+@@ -913,8 +913,10 @@
+ 	/* This function cannot be called without lmb support */
+ 	if (!CONFIG_IS_ENABLED(LMB))
+ 		return -EFAULT;
++	bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "b:setup_linux");	/* xylem, dev */
+ 	if (CONFIG_IS_ENABLED(OF_LIBFDT))
+ 		boot_fdt_add_mem_rsv_regions(*of_flat_tree);
++	bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "b:rsv");	/* xylem, dev */
+ 
+ 	if (IS_ENABLED(CONFIG_SYS_BOOT_GET_CMDLINE)) {
+ 		ret = boot_get_cmdline(&images->cmdline_start,
+@@ -929,6 +931,7 @@
+ 		ret = boot_relocate_fdt(of_flat_tree, &of_size);
+ 		if (ret)
+ 			return ret;
++	bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "b:relocated");	/* xylem, dev */
+ 	}
+ 
+ 	if (CONFIG_IS_ENABLED(OF_LIBFDT) && of_size) {
+@@ -936,6 +939,7 @@
+ 		if (ret)
+ 			return ret;
+ 	}
++	bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "b:libfdt");	/* xylem, dev */
+ 
+ 	return 0;
+ }
+--- a/boot/image-fdt.c	2026-11-17 03:36:42.440055328 +0000
++++ b/boot/image-fdt.c	2026-11-17 03:36:58.606281862 +0000
+@@ -8,6 +8,7 @@
+  * Wolfgang Denk, DENX Software Engineering, wd@denx.de.
+  */
+ 
++#include <bootstage.h>
+ #include <command.h>
+ #include <fdt_support.h>
+ #include <fdtdec.h>
+@@ -609,15 +610,18 @@
+ 		printf("ERROR: root node setup failed\n");
+ 		goto err;
+ 	}
++	bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "f:start");	/* xylem, dev */
+ 	if (fdt_chosen(blob) < 0) {
+ 		printf("ERROR: /chosen node create failed\n");
+ 		goto err;
+ 	}
++	bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "f:chosen");	/* xylem, dev */
+ 	if (arch_fixup_fdt(blob) < 0) {
+ 		printf("ERROR: arch-specific fdt fixup failed\n");
+ 		goto err;
+ 	}
+ 
++	bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "f:arch");	/* xylem, dev */
+ 	fdt_ret = optee_copy_fdt_nodes(blob);
+ 	if (fdt_ret) {
+ 		printf("ERROR: transfer of optee nodes to new fdt failed: %s\n",
+@@ -632,9 +636,11 @@
+ 					strlen(images->fit_uname_cfg) + 1, 1);
+ 
+ 	/* Update ethernet nodes */
++	bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "f:optee");	/* xylem, dev */
+ 	fdt_fixup_ethernet(blob);
+ #if IS_ENABLED(CONFIG_CMD_PSTORE)
+ 	/* Append PStore configuration */
++	bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "f:ethernet");	/* xylem, dev */
+ 	fdt_fixup_pstore(blob);
+ #endif
+ 	if (IS_ENABLED(CONFIG_OF_BOARD_SETUP)) {
+@@ -652,6 +658,7 @@
+ 			goto err;
+ 		}
+ 	}
++	bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "f:board");	/* xylem, dev */
+ 	if (IS_ENABLED(CONFIG_OF_SYSTEM_SETUP)) {
+ 		fdt_ret = ft_system_setup(blob, gd->bd);
+ 		if (fdt_ret) {
+@@ -661,6 +668,7 @@
+ 		}
+ 	}
+ 
++	bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "f:system");	/* xylem, dev */
+ 	if (fdt_initrd(blob, *initrd_start, *initrd_end))
+ 		goto err;
+ 
+@@ -694,6 +702,7 @@
+ 		lmb_free(map_to_sysmem(blob), fdt_totalsize(blob), LMB_NONE);
+ 
+ 	/* xylem (plastron's): leave room for the bootstage record added after this */
++	bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "f:verify_event");	/* xylem, dev */
+ 	ret = fdt_shrink_to_minimum(blob, 4096);
+ 	if (ret < 0)
+ 		goto err;

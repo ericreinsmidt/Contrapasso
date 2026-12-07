@@ -1,0 +1,29 @@
+From: burrow
+Subject: [PATCH] drm/panfrost: a 2 s job timeout, not 500 ms
+
+On the RG DS Plus the Mali-G52 runs at 200 to 800 MHz under devfreq, and
+can be at 200 MHz as the farm starts: a frame whose one render pass takes
+125 ms at 800 MHz can take 500 ms there, and the farm's first frame (the
+plants' layers drawn whole in one pass) took about 505 ms. At 500 ms such
+a job is taken for a hang: soft-stopped, the GPU reset and the job run
+again, a visible glitch at best, and the path the timeout handler's power
+race (patch 0025) was found on.
+
+A job that really hangs is now found 1.5 s later, and the farm waits for
+it that much longer before the reset; nothing else waits on the timeout.
+Panthor, for the newer Malis, gives a job 5000 ms. This doesn't fix the
+race (0025 does); it makes timeouts of jobs that were never hung rarer.
+Keeping each pass well under the timeout, at the lowest clock, is still
+the farm's to do.
+---
+--- a/drivers/gpu/drm/panfrost/panfrost_job.c	2026-11-21 02:27:29
++++ b/drivers/gpu/drm/panfrost/panfrost_job.c	2026-11-21 02:27:29
+@@ -23,7 +23,7 @@
+ #include "panfrost_dump.h"
+ 
+ #define MAX_JM_CTX_PER_FILE 64
+-#define JOB_TIMEOUT_MS 500
++#define JOB_TIMEOUT_MS 2000
+ 
+ #define job_write(dev, reg, data) writel(data, dev->iomem + (reg))
+ #define job_read(dev, reg) readl(dev->iomem + (reg))

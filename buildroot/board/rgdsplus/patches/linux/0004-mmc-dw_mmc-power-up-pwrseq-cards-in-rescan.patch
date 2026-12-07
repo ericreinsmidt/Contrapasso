@@ -1,0 +1,30 @@
+From: xylem
+Subject: [PATCH] mmc: dw_mmc: power up cards behind a power sequence in rescan
+
+mmc_start_host() powers the card up inside the host's probe, power sequence
+and all. Linux mounts root only once every probe is done, so on the RG DS
+Plus the SDIO Wi-Fi's 200 ms post-power-on delay held the root mount back
+by about 0.1 s after the boot card was ready. With
+MMC_CAP2_NO_PRESCAN_POWERUP the rescan work powers the card up instead,
+before it scans, with the same sequence.
+---
+--- a/drivers/mmc/host/dw_mmc.c	2026-06-27 10:08:18.000000000 +0000
++++ b/drivers/mmc/host/dw_mmc.c	2026-11-16 23:38:09.914531142 +0000
+@@ -2850,6 +2850,17 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * xylem: a card behind a power sequence powers up in the host's rescan
++	 * work rather than in its probe. Linux mounts root only once every
++	 * probe is done, and the RG DS Plus's SDIO Wi-Fi sleeps 200 ms after
++	 * power-on (post-power-on-delay-ms): the boot card was ready at 0.53 s
++	 * and root waited until 0.64 s for the Wi-Fi. The rescan powers the
++	 * card up before it scans, with the same sequence and delay.
++	 */
++	if (mmc->pwrseq)
++		mmc->caps2 |= MMC_CAP2_NO_PRESCAN_POWERUP;
++
+ 	mmc_of_parse_clk_phase(host->dev, &host->phase_map);
+ 
+ 	ret = dw_mci_init_host_caps(host);

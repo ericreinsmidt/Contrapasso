@@ -1,0 +1,24 @@
+From: xylem
+Subject: [PATCH] mmc: dw_mmc: no 100 us wait after each command on the RK3568
+
+dw_mmc waited 100 us after every command: 3.6 ms of the 36 tuning
+commands alone, and the card init runs in the SPL and in U-Boot. Linux's
+dw_mmc has no such wait.
+---
+--- a/drivers/mmc/dw_mmc.c	2026-11-17 00:46:24
++++ b/drivers/mmc/dw_mmc.c	2026-11-17 00:46:24
+@@ -543,7 +543,13 @@
+ 		}
+ 	}
+ 
+-	udelay(100);
++	/*
++	 * xylem: not on the RK3568, where it was 100 us after every command,
++	 * 3.6 ms of the 36 tuning commands alone, in the SPL and U-Boot both.
++	 * Linux's dw_mmc has no such wait.
++	 */
++	if (!IS_ENABLED(CONFIG_ROCKCHIP_RK3568))
++		udelay(100);
+ 
+ 	return ret;
+ }

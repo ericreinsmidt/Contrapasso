@@ -1,0 +1,16 @@
+#!/bin/sh
+# The boot is through: clear the boot flag that boot.cmd set just before it
+# started the kernel (a word of RAM at 0x30040000, reserved in the device
+# tree). Left set, the next boot.scr would take this boot for one that died
+# and leave the next one to boot.good.scr. Last in rcS, after dropbear: a boot
+# counts as good once it can be reached over the cable. When Leaf's launcher
+# runs, this moves to the moment it's up (with the green LED).
+#
+# Only with a device tree that reserves the word: with an older one, that RAM
+# could be the kernel's.
+case "$1" in
+start)
+	[ -d /proc/device-tree/reserved-memory/bootflag@30040000 ] && devmem 0x30040000 32 0
+	;;
+esac
+exit 0

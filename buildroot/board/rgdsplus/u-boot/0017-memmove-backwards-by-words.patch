@@ -1,0 +1,54 @@
+From: xylem
+Subject: [PATCH] lib: memmove backwards a word at a time when aligned
+
+memmove copies forwards with memcpy, a word at a time when aligned, but an
+overlapping copy to a higher address went byte by byte. Adding U-Boot's
+bootstage records to the kernel's device tree (BOOTSTAGE_FDT) shifts the
+rest of the tree along at every insert: 72 ms on the RG DS Plus for 58
+records. Copy backwards by longs, or by 32-bit words, when both ends are
+aligned (after the odd bytes at the end); aligned accesses only, so it is
+safe before the MMU is on too.
+---
+--- a/lib/string.c	2026-11-17 01:09:33.167116873 +0000
++++ b/lib/string.c	2026-11-17 01:10:32.089199959 +0000
+@@ -616,6 +616,40 @@
+ 	} else {
+ 		tmp = (char *) dest + count;
+ 		s = (char *) src + count;
++		/*
++		 * xylem: backwards a word at a time where both line up, like
++		 * memcpy forwards: bytes until the source end is aligned, then
++		 * longs or 32-bit words if the destination end is aligned too.
++		 * Byte by byte, adding U-Boot's timing records to the kernel's
++		 * device tree (each insert shifts the rest of the tree along, to
++		 * an unaligned end) took 72 ms on the RG DS Plus. Aligned
++		 * accesses only, so it is safe with the MMU off too.
++		 */
++		while (count && ((ulong)s & 3)) {
++			*--tmp = *--s;
++			count--;
++		}
++		if (!(((ulong)tmp | (ulong)s) & (sizeof(ulong) - 1))) {
++			ulong *dl = (ulong *)tmp;
++			const ulong *sl = (const ulong *)s;
++
++			while (count >= sizeof(ulong)) {
++				*--dl = *--sl;
++				count -= sizeof(ulong);
++			}
++			tmp = (char *)dl;
++			s = (char *)sl;
++		} else if (!((ulong)tmp & 3)) {
++			u32 *dw = (u32 *)tmp;
++			const u32 *sw = (const u32 *)s;
++
++			while (count >= 4) {
++				*--dw = *--sw;
++				count -= 4;
++			}
++			tmp = (char *)dw;
++			s = (char *)sw;
++		}
+ 		while (count--)
+ 			*--tmp = *--s;
+ 		}

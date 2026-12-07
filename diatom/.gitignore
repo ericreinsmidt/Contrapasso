@@ -1,0 +1,16 @@
+# macOS
+.DS_Store
+._*
+
+# Build products
+/build/
+/out/
+
+# Spikes are throwaway by definition and must not be committed.
+/spike/
+
+*.o
+
+
+# Retired things kept for reference, out of the repository
+/attic/

@@ -1,0 +1,84 @@
+From: xylem
+Subject: [PATCH] drm/bridge: dw-mipi-dsi: poll the status every 10 us, not 1 ms
+
+The command and PHY status waits looked every millisecond, which is a 250
+to 1000 us sleep after the first look. A command in low-power mode takes
+tens of microseconds, so each of a panel's ~50 init commands slept up to
+a millisecond, on the way to the RG DS Plus's first picture.
+---
+--- a/drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi.c	2026-11-17 01:31:35
++++ b/drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi.c	2026-11-17 01:31:35
+@@ -225,6 +225,13 @@
+ 
+ #define PHY_STATUS_TIMEOUT_US		10000
+ #define CMD_PKT_STATUS_TIMEOUT_US	20000
++/*
++ * xylem: how often to look at the command and PHY status while waiting. It
++ * was 1 ms (a 250 to 1000 us sleep after the first look), and a command in
++ * low-power mode takes tens of microseconds, so each of a panel's ~50
++ * init commands slept up to a millisecond on the way to the first picture.
++ */
++#define DSI_STATUS_POLL_US		10
+ 
+ #ifdef CONFIG_DEBUG_FS
+ #define VPG_DEFS(name, dsi) \
+@@ -411,7 +418,7 @@
+ 	u32 val, mask;
+ 
+ 	ret = readl_poll_timeout(dsi->base + DSI_CMD_PKT_STATUS,
+-				 val, !(val & GEN_CMD_FULL), 1000,
++				 val, !(val & GEN_CMD_FULL), DSI_STATUS_POLL_US,
+ 				 CMD_PKT_STATUS_TIMEOUT_US);
+ 	if (ret) {
+ 		dev_err(dsi->dev, "failed to get available command FIFO\n");
+@@ -423,7 +430,7 @@
+ 	mask = GEN_CMD_EMPTY | GEN_PLD_W_EMPTY;
+ 	ret = readl_poll_timeout(dsi->base + DSI_CMD_PKT_STATUS,
+ 				 val, (val & mask) == mask,
+-				 1000, CMD_PKT_STATUS_TIMEOUT_US);
++				 DSI_STATUS_POLL_US, CMD_PKT_STATUS_TIMEOUT_US);
+ 	if (ret) {
+ 		dev_err(dsi->dev, "failed to write command FIFO\n");
+ 		return ret;
+@@ -454,7 +461,7 @@
+ 		}
+ 
+ 		ret = readl_poll_timeout(dsi->base + DSI_CMD_PKT_STATUS,
+-					 val, !(val & GEN_PLD_W_FULL), 1000,
++					 val, !(val & GEN_PLD_W_FULL), DSI_STATUS_POLL_US,
+ 					 CMD_PKT_STATUS_TIMEOUT_US);
+ 		if (ret) {
+ 			dev_err(dsi->dev,
+@@ -478,7 +485,7 @@
+ 	/* Wait end of the read operation */
+ 	ret = readl_poll_timeout(dsi->base + DSI_CMD_PKT_STATUS,
+ 				 val, !(val & GEN_RD_CMD_BUSY),
+-				 1000, CMD_PKT_STATUS_TIMEOUT_US);
++				 DSI_STATUS_POLL_US, CMD_PKT_STATUS_TIMEOUT_US);
+ 	if (ret) {
+ 		dev_err(dsi->dev, "Timeout during read operation\n");
+ 		return ret;
+@@ -488,7 +495,7 @@
+ 		/* Read fifo must not be empty before all bytes are read */
+ 		ret = readl_poll_timeout(dsi->base + DSI_CMD_PKT_STATUS,
+ 					 val, !(val & GEN_PLD_R_EMPTY),
+-					 1000, CMD_PKT_STATUS_TIMEOUT_US);
++					 DSI_STATUS_POLL_US, CMD_PKT_STATUS_TIMEOUT_US);
+ 		if (ret) {
+ 			dev_err(dsi->dev, "Read payload FIFO is empty\n");
+ 			return ret;
+@@ -919,12 +926,12 @@
+ 		  PHY_UNRSTZ | PHY_UNSHUTDOWNZ);
+ 
+ 	ret = readl_poll_timeout(dsi->base + DSI_PHY_STATUS, val,
+-				 val & PHY_LOCK, 1000, PHY_STATUS_TIMEOUT_US);
++				 val & PHY_LOCK, DSI_STATUS_POLL_US, PHY_STATUS_TIMEOUT_US);
+ 	if (ret)
+ 		DRM_DEBUG_DRIVER("failed to wait phy lock state\n");
+ 
+ 	ret = readl_poll_timeout(dsi->base + DSI_PHY_STATUS,
+-				 val, val & PHY_STOP_STATE_CLK_LANE, 1000,
++				 val, val & PHY_STOP_STATE_CLK_LANE, DSI_STATUS_POLL_US,
+ 				 PHY_STATUS_TIMEOUT_US);
+ 	if (ret)
+ 		DRM_DEBUG_DRIVER("failed to wait phy clk lane stop state\n");

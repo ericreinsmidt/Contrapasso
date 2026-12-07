@@ -1,0 +1,50 @@
+#!/bin/sh
+# USB networking over the cable (CDC NCM), so a computer reaches the device
+# without the debug UART. 10.60.0.1, with udhcpd giving the computer an address
+# beside it. NCM (not ECM) so Windows works too; Microsoft's OS descriptors name
+# Windows' own NCM driver so it loads without a prompt.
+#
+# First in rcS: the computer needs about half a second to enumerate the gadget,
+# and that wait overlaps the rest of the boot. The cable goes in the DC/USB
+# port, whose controller the device tree makes peripheral-only, so there's no
+# USB role to switch. Loopback comes up here too, in place of ifupdown.
+GADGET=/sys/kernel/config/usb_gadget/contrapasso
+
+case "$1" in
+start)
+	ip link set lo up
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		[ -n "$(ls /sys/class/udc 2>/dev/null)" ] && break
+		sleep 0.1
+	done
+	mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+	mkdir -p "$GADGET"
+	cd "$GADGET" || exit 1
+	echo 0x1d6b > idVendor               # Linux Foundation
+	echo 0x0104 > idProduct              # Multifunction Composite Gadget
+	echo 0x0200 > bcdUSB
+	echo 0x0100 > bcdDevice
+	mkdir -p strings/0x409
+	echo "contrapasso" > strings/0x409/manufacturer
+	echo "Anbernic RG DS Plus" > strings/0x409/product
+	mkdir -p functions/ncm.usb0
+	echo 02:60:78:01:00:01 > functions/ncm.usb0/dev_addr
+	echo 02:60:78:01:00:02 > functions/ncm.usb0/host_addr
+	mkdir -p configs/c.1/strings/0x409
+	echo "NCM" > configs/c.1/strings/0x409/configuration
+	[ -e configs/c.1/ncm.usb0 ] || ln -s "$GADGET/functions/ncm.usb0" configs/c.1/
+	echo 1 > os_desc/use
+	echo 0xcd > os_desc/b_vendor_code
+	echo MSFT100 > os_desc/qw_sign
+	echo WINNCM > functions/ncm.usb0/os_desc/interface.ncm/compatible_id
+	[ -e os_desc/c.1 ] || ln -s "$GADGET/configs/c.1" os_desc/
+	ls /sys/class/udc | head -n1 > UDC
+	ip link set usb0 up
+	ip addr add 10.60.0.1/24 dev usb0
+	udhcpd /etc/udhcpd.conf
+	;;
+stop)
+	killall udhcpd 2>/dev/null
+	[ -w "$GADGET/UDC" ] && echo "" > "$GADGET/UDC"
+	;;
+esac

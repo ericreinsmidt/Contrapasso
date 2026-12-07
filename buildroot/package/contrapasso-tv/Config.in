@@ -1,0 +1,10 @@
+config BR2_PACKAGE_CONTRAPASSO_TV
+	bool "contrapasso-tv"
+	depends on BR2_PACKAGE_MESA3D_CONTRAPASSO
+	depends on BR2_PACKAGE_CONTRAPASSO_DIATOM
+	select BR2_PACKAGE_LIBDRM
+	select BR2_PACKAGE_FFMPEG
+	help
+	  The bottom panel's TV, and the launcher for the game on the
+	  top panel: the channel guide, a commercial on every death, the
+	  pause menu, the stats.

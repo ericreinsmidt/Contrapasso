@@ -1,0 +1,35 @@
+# contrapasso's inittab, in place of Buildroot's default: mount the basics and run
+# rcS (the USB-cable network and dropbear).
+#
+# The boot screen isn't here: the kernel starts it as init
+# (init=/usr/bin/contrapasso-splash in boot.cmd), and it becomes this init once the
+# picture is up, leaving its background half to fill in the readout. No getty
+# anywhere: the kernel has no serial driver (the debug UART isn't wired), and
+# nothing shows a console on the panels.
+::sysinit:/bin/mount -t proc proc /proc
+::sysinit:/bin/mount -t sysfs sysfs /sys
+# pstore (ramoops): the last boot's console log, a panic included, survives a reset
+::sysinit:/bin/mount -t pstore pstore /sys/fs/pstore
+::sysinit:/bin/mkdir -p /dev/pts /dev/shm
+::sysinit:/bin/mount -a
+::sysinit:/bin/hostname -F /etc/hostname
+# The data partition at /data (ROMs, commercials, saves), made over the rest
+# of the card at the first boot; mounted in the background (etc/init.d/data)
+::sysinit:/etc/init.d/data start
+::sysinit:/etc/init.d/rcS
+# The kernel mounts root read-only (ro in boot.cmd): a read-write mount writes
+# the superblock and waits for the card, 2 to 7 ms ahead of init. Nothing
+# before here writes to root (dropbear's host key is there already; /var/run,
+# /var/log and /tmp are tmpfs), so it goes read-write now, after rcS, as
+# "once" entries start without init waiting on them.
+::once:/bin/mount -o remount,rw /
+
+::ctrlaltdel:/sbin/reboot
+# The TV: once the boot's done, the guide on the bottom panel (the versions on
+# the card as channels) and the game on the top one when one's chosen; again
+# if it ever stops
+::respawn:/usr/bin/contrapasso-tv
+
+# A game ended (its saves written) and /data unmounted, before the rest
+::shutdown:/etc/init.d/data stop
+::shutdown:/bin/umount -a -r

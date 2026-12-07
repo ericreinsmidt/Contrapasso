@@ -1,0 +1,169 @@
+From: xylem
+Subject: [PATCH] mmc: bootstage marks through the card init (development)
+
+Marks at each step of the SD card's init and around each partition test, and the number of ACMD41 polls
+before the card is ready (op_loops), to see where U-Boot's 265 ms in
+"mmc dev" go.
+---
+--- a/drivers/mmc/mmc.c	2026-11-16 23:54:57.437013940 +0000
++++ b/drivers/mmc/mmc.c	2026-11-17 00:09:23.275496662 +0000
+@@ -28,6 +28,11 @@
+ #include <linux/printk.h>
+ #include <div64.h>
+ #include "mmc_private.h"
++#include <bootstage.h>
++#include <env.h>
++
++/* xylem, development: bootstage marks through the card init */
++#define XM(name) bootstage_mark_name(BOOTSTAGE_ID_ALLOC, name)
+ 
+ #define DEFAULT_CMD6_TIMEOUT_MS  500
+ 
+@@ -689,11 +694,16 @@
+ 		if (cmd.response[0] & OCR_BUSY)
+ 			break;
+ 
+-		if (timeout-- <= 0)
++		if (timeout-- <= 0) {
++			if (!IS_ENABLED(CONFIG_XPL_BUILD))
++				env_set_hex("op_resp", cmd.response[0]);
+ 			return -EOPNOTSUPP;
++		}
+ 
+ 		udelay(1000);
+ 	}
++	if (!IS_ENABLED(CONFIG_XPL_BUILD))
++		env_set_ulong("op_loops", 1000 - timeout);
+ 
+ 	if (mmc->version != SD_VERSION_2)
+ 		mmc->version = SD_VERSION_1_0;
+@@ -2666,6 +2676,7 @@
+ 			pr_warn("MMC: SET_DSR failed\n");
+ 	}
+ 
++	XM("m:cid_csd");
+ 	/* Select the card, and put it into Transfer Mode */
+ 	if (!mmc_host_is_spi(mmc)) { /* cmd not supported in spi */
+ 		cmd.cmdidx = MMC_CMD_SELECT_CARD;
+@@ -2699,10 +2710,13 @@
+ 	mmc_set_bus_width(mmc, 1);
+ #else
+ 	if (IS_SD(mmc)) {
++		XM("m:before_caps");
+ 		err = sd_get_capabilities(mmc);
+ 		if (err)
+ 			return err;
++		XM("m:caps");
+ 		err = sd_select_mode_and_width(mmc, mmc->card_caps);
++		XM("m:mode");
+ 	} else {
+ 		err = mmc_get_capabilities(mmc);
+ 		if (err)
+@@ -2894,9 +2908,11 @@
+ 	if (mmc->has_init)
+ 		return 0;
+ 
++	XM("m:op_cond_start");
+ 	err = mmc_power_init(mmc);
+ 	if (err)
+ 		return err;
++	XM("m:power_init");
+ 
+ #ifdef CONFIG_MMC_QUIRKS
+ 	mmc->quirks = MMC_QUIRK_RETRY_SET_BLOCKLEN |
+@@ -2905,6 +2921,7 @@
+ #endif
+ 
+ 	err = mmc_power_cycle(mmc);
++	XM("m:power_cycle");
+ 	if (err) {
+ 		/*
+ 		 * if power cycling is not supported, we should not try
+@@ -2938,11 +2955,13 @@
+ 
+ 	mmc_send_init_stream(mmc);
+ 
++	XM("m:reinit");
+ 	/* Reset the Card */
+ 	err = mmc_go_idle(mmc);
+ 
+ 	if (err)
+ 		return err;
++	XM("m:idle");
+ 
+ 	/* The internal partition reset to user partition(0) at every CMD0 */
+ 	mmc_get_blk_desc(mmc)->hwpart = 0;
+@@ -2950,8 +2969,10 @@
+ 	/* Test for SD version 2 */
+ 	err = mmc_send_if_cond(mmc);
+ 
++	XM("m:if_cond");
+ 	/* Now try to get the SD card's operating condition */
+ 	err = sd_send_op_cond(mmc, uhs_en);
++	XM("m:op_cond");
+ 	if (err && uhs_en) {
+ 		uhs_en = false;
+ 		mmc_power_cycle(mmc);
+@@ -3082,6 +3103,7 @@
+ 
+ 	if (!err)
+ 		err = mmc_complete_init(mmc);
++	XM("m:complete_init");
+ 	if (err) {
+ 		pr_info("%s: %d, time %lu\n", __func__, err, get_timer(start));
+ 		return err;
+--- a/disk/part.c	2026-11-16 23:56:23.548197030 +0000
++++ b/disk/part.c	2026-11-16 23:56:23.647859989 +0000
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <blk.h>
++#include <bootstage.h>
+ #include <command.h>
+ #include <env.h>
+ #include <errno.h>
+@@ -295,7 +296,9 @@
+ 	for (entry = drv; entry != drv + n_ents; entry++) {
+ 		int ret;
+ 
++		bootstage_mark_name(BOOTSTAGE_ID_ALLOC, entry->name);	/* xylem, dev */
+ 		ret = entry->test(desc);
++		bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "p:tested");	/* xylem, dev */
+ 		debug("%s: try '%s': ret=%d\n", __func__, entry->name, ret);
+ 		if (!ret) {
+ 			desc->part_type = entry->part_type;
+--- a/cmd/mmc.c	2026-11-16 23:58:14.422317419 +0000
++++ b/cmd/mmc.c	2026-11-16 23:58:14.534094590 +0000
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <blk.h>
++#include <bootstage.h>
+ #include <command.h>
+ #include <console.h>
+ #include <display_options.h>
+@@ -154,11 +155,13 @@
+ 
+ 	if (mmc_init(mmc))
+ 		return NULL;
++	bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "c:mmc_init");	/* xylem, dev */
+ 
+ #ifdef CONFIG_BLOCK_CACHE
+ 	struct blk_desc *bd = mmc_get_blk_desc(mmc);
+ 	blkcache_invalidate(bd->uclass_id, bd->devnum);
+ #endif
++	bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "c:blkcache");	/* xylem, dev */
+ 
+ 	return mmc;
+ }
+@@ -599,8 +602,10 @@
+ 	env_set_ulong("mmc_width", mmc->bus_width);
+ 
+ 	ret = blk_select_hwpart_devnum(UCLASS_MMC, dev, part);
++	bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "c:hwpart");	/* xylem, dev */
+ 	printf("switch to partitions #%d, %s\n",
+ 	       part, (!ret) ? "OK" : "ERROR");
++	bootstage_mark_name(BOOTSTAGE_ID_ALLOC, "c:printed");	/* xylem, dev */
+ 	if (ret)
+ 		return 1;
+ 

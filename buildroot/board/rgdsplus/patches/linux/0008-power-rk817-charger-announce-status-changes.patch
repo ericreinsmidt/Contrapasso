@@ -1,0 +1,105 @@
+From: xylem
+Subject: [PATCH] power: supply: rk817: announce charge status changes
+
+The charge status settles a few seconds after the cable goes in or out (the
+charger's state, and the average current that decides "discharging"), and
+only the 8-second monitor re-read it, without calling
+power_supply_changed(). The plug interrupts announced the change before
+any of it had moved. So whatever follows the status, here the charging
+LED's power-supply trigger, kept showing the state before the plug: on the
+RG DS Plus the charging LED went on when unplugged and off when plugged in.
+Read the charger before announcing a plug-in, look every 500 ms for 5 s
+after a plug or unplug, and announce whenever the reported status changes.
+---
+--- a/drivers/power/supply/rk817_charger.c	2026-06-27 10:08:18.000000000 +0000
++++ b/drivers/power/supply/rk817_charger.c	2026-11-17 02:01:48.362537651 +0000
+@@ -54,6 +54,10 @@
+ 	bool plugged_in;
+ 	bool battery_present;
+ 
++	/* xylem: quick looks after a plug or unplug; set once work exists */
++	int fast_polls;
++	bool monitor_ready;
++
+ 	/*
+ 	 * voltage_k and voltage_b values are used to calibrate the ADC
+ 	 * voltage readings. While they are documented in the BSP kernel and
+@@ -570,6 +574,30 @@
+ 
+ }
+ 
++/*
++ * xylem: the charge status settles a few seconds after a plug or unplug (the
++ * charger's state, and the average current that decides "discharging"), and
++ * only rk817_charging_monitor() re-reads it, every 8 s, without announcing a
++ * change. So whatever followed the status (the charging LED's trigger) kept
++ * showing the state before the plug. Look every 500 ms for 5 s after one,
++ * and announce whenever the reported status changes.
++ */
++static int rk817_bat_status(struct rk817_charger *charger)
++{
++	union power_supply_propval val = {};
++
++	rk817_bat_get_prop(charger->bat_ps, POWER_SUPPLY_PROP_STATUS, &val);
++	return val.intval;
++}
++
++static void rk817_poll_soon(struct rk817_charger *charger)
++{
++	charger->fast_polls = 10;
++	if (charger->monitor_ready)
++		mod_delayed_work(system_percpu_wq, &charger->work,
++				 msecs_to_jiffies(500));
++}
++
+ static irqreturn_t rk817_plug_in_isr(int irq, void *cg)
+ {
+ 	struct rk817_charger *charger;
+@@ -582,6 +610,7 @@
+ 	charger->soc_cal = 0;
+ 
+ 	rk817_read_props(charger);
++	rk817_poll_soon(charger);
+ 
+ 	dev_dbg(charger->dev, "Power Cord Inserted\n");
+ 
+@@ -623,6 +652,8 @@
+ 
+ 	dev_dbg(charger->dev, "Power Cord Removed\n");
+ 
++	rk817_poll_soon(charger);
++
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -1041,11 +1072,21 @@
+ {
+ 	struct rk817_charger *charger;
+ 
++	int old_status;
++
+ 	charger = container_of(work, struct rk817_charger, work.work);
+ 
++	old_status = rk817_bat_status(charger);
+ 	rk817_read_props(charger);
++	if (rk817_bat_status(charger) != old_status)
++		power_supply_changed(charger->bat_ps);
+ 
+-	/* Run every 8 seconds like the BSP driver did. */
++	/* Run every 8 seconds like the BSP driver did (xylem: or sooner, above). */
++	if (charger->fast_polls > 0) {
++		charger->fast_polls--;
++		queue_delayed_work(system_percpu_wq, &charger->work, msecs_to_jiffies(500));
++		return;
++	}
+ 	queue_delayed_work(system_percpu_wq, &charger->work, msecs_to_jiffies(8000));
+ }
+ 
+@@ -1204,6 +1245,7 @@
+ 					   rk817_charging_monitor);
+ 	if (ret)
+ 		return ret;
++	charger->monitor_ready = true;
+ 
+ 	/* Force the first update immediately. */
+ 	mod_delayed_work(system_percpu_wq, &charger->work, 0);

@@ -1,0 +1,29 @@
+From: xylem
+Subject: [PATCH] mmc: card-init marks in the SPL too (development)
+
+The marks of u-boot/0011, in the SPL as counter values in RAM at
+0x3003fe80, which local/xspl reads.
+---
+--- a/drivers/mmc/mmc.c	2026-11-17 00:45:24
++++ b/drivers/mmc/mmc.c	2026-11-17 00:45:24
+@@ -34,6 +34,20 @@
+ 
+ /* xylem, development: bootstage marks through the card init */
+ #define XM(name) bootstage_mark_name(BOOTSTAGE_ID_ALLOC, name)
++#ifdef CONFIG_XPL_BUILD
++/*
++ * xylem, development: in the SPL, which keeps no bootstage records, the
++ * same marks as counter values in RAM at 0x3003fe80 (local/xspl reads them)
++ */
++static int xylem_spl_xm;
++#undef XM
++#define XM(name) do { \
++	u64 count; \
++	asm volatile("isb; mrs %0, cntpct_el0" : "=r"(count)); \
++	if (xylem_spl_xm < 16) \
++		*(volatile u32 *)(0x3003fe80UL + 4 * xylem_spl_xm++) = (u32)count; \
++} while (0)
++#endif
+ 
+ #define DEFAULT_CMD6_TIMEOUT_MS  500
+ 

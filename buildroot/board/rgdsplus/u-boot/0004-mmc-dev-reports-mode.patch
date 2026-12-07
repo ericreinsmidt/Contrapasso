@@ -1,0 +1,22 @@
+From: xylem
+Subject: [PATCH] cmd: mmc: mmc dev records the card's mode, clock and width
+
+With no serial console there's no seeing what mode U-Boot ran the SD card in.
+mmc dev now leaves it in the environment (mmc_mode is enum bus_mode: 0 legacy,
+2 SD high speed, 9 SDR104; mmc_clock in Hz; mmc_width in bits), and boot.cmd
+passes them to the kernel command line as xylem.mmc=mode,clock,width.
+Development only.
+--- a/cmd/mmc.c
++++ b/cmd/mmc.c
+@@ -593,6 +593,11 @@
+ 	if (!mmc)
+ 		return CMD_RET_FAILURE;
+ 
++	/* xylem: what mode the card ended up in, for the kernel command line */
++	env_set_ulong("mmc_mode", mmc->selected_mode);
++	env_set_ulong("mmc_clock", mmc->clock);
++	env_set_ulong("mmc_width", mmc->bus_width);
++
+ 	ret = blk_select_hwpart_devnum(UCLASS_MMC, dev, part);
+ 	printf("switch to partitions #%d, %s\n",
+ 	       part, (!ret) ? "OK" : "ERROR");

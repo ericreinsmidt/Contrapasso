@@ -1,0 +1,31 @@
+From: xylem
+Subject: [PATCH] mmc: rockchip_dw_mmc: ask for double the card clock
+
+The controller halves its input clock before CLKDIV, as Linux's
+dw_mmc-rockchip knows (RK3288_CLKGEN_DIV) and U-Boot's driver didn't: in
+bypass mode the card got half the clock asked for. On the RG DS Plus the SD
+card ran SD high speed at 25 MHz, and U-Boot read the kernel at 12 MB/s.
+Ask the clock for double, falling back to the plain rate where double isn't
+available (the clock has fixed sources: 400k/750k, 24M, 50M, 100M, 300M,
+400M).
+---
+--- a/drivers/mmc/rockchip_dw_mmc.c
++++ b/drivers/mmc/rockchip_dw_mmc.c
+@@ -48,7 +48,16 @@
+ 	if (host->mmc->selected_mode == MMC_DDR_52 && host->mmc->bus_width == 8)
+ 		freq *= 2;
+ 
+-	ret = clk_set_rate(&priv->clk, freq);
++	/*
++	 * xylem: the controller divides its input clock by 2 before CLKDIV
++	 * (RK3288_CLKGEN_DIV in Linux's dw_mmc-rockchip, which asks for double
++	 * for the same reason). Asked for just freq, the card ran at half of
++	 * it: 25 MHz in SD high speed, about 12 MB/s. Rates the clock can't
++	 * double (the 400 kHz identification clock) fall back to freq.
++	 */
++	ret = clk_set_rate(&priv->clk, freq * 2);
++	if (ret < 0)
++		ret = clk_set_rate(&priv->clk, freq);
+ 	if (ret < 0) {
+ 		debug("%s: err=%d\n", __func__, ret);
+ 		return 0;

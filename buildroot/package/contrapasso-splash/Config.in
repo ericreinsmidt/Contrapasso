@@ -1,0 +1,8 @@
+config BR2_PACKAGE_CONTRAPASSO_SPLASH
+	bool "contrapasso-splash"
+	select BR2_PACKAGE_LIBDRM
+	help
+	  The RG DS Plus's boot screen: the contrapasso name on both panels, from
+	  the moment they light, with how long the boot took (to the picture
+	  and to SSH over the cable). The kernel starts it as init
+	  (init=/usr/bin/contrapasso-splash); it then becomes busybox's init.

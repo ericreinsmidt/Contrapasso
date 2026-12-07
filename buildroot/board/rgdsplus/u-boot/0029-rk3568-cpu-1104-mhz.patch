@@ -1,0 +1,42 @@
+From: xylem
+Subject: [PATCH] rockchip: rk3568: the CPU at 1104 MHz, not halved, from the SPL on
+
+Everything before Linux's cpufreq runs at the clock the boot loader sets:
+the SPL, U-Boot, unpacking the kernel and the kernel's own boot up to its
+late probes. That was 816 MHz, divided by two by the core divider until
+the boot script undid it. 1104 MHz needs 900 mV by the RK3568's operating
+points, and vdd_cpu comes up at 1000 mV, so no regulator change; the core
+divider at 1, so the CPU runs at the rate asked for.
+---
+--- a/arch/arm/include/asm/arch-rockchip/cru_rk3568.h	2025-10-06 15:13:09
++++ b/arch/arm/include/asm/arch-rockchip/cru_rk3568.h	2026-11-17 02:14:15
+@@ -11,7 +11,13 @@
+ #define KHz		1000
+ #define OSC_HZ		(24 * MHz)
+ 
+-#define APLL_HZ		(816 * MHz)
++/*
++ * xylem: 1104 MHz, from the SPL on. The RK3568's operating points want 900 mV
++ * for it, and vdd_cpu comes up at 1000 mV. Everything before Linux's cpufreq
++ * runs at this clock: the SPL, U-Boot, the kernel's unpacking and the
++ * kernel's boot up to its late probes.
++ */
++#define APLL_HZ		(1104 * MHz)
+ #define GPLL_HZ		(1188 * MHz)
+ #define CPLL_HZ		(1000 * MHz)
+ #define PPLL_HZ		(200 * MHz)
+--- a/drivers/clk/rockchip/clk_rk3568.c	2025-10-06 15:13:09
++++ b/drivers/clk/rockchip/clk_rk3568.c	2026-11-17 02:14:15
+@@ -549,7 +549,11 @@
+ 		      SCLK_CORE_PRE_SEL_SHIFT) |
+ 		     (SCLK_CORE_SRC_SEL_APLL <<
+ 		      SCLK_CORE_SRC_SEL_SHIFT) |
+-		     (1 << SCLK_CORE_SRC_DIV_SHIFT));
++		     /*
++		      * xylem: the core at the PLL's rate. This divided it
++		      * by two, so the CPU ran at half the rate asked for.
++		      */
++		     (0 << SCLK_CORE_SRC_DIV_SHIFT));
+ 
+ 	/*
+ 	 * set up dependent divisors for DBG and ACLK clocks.
